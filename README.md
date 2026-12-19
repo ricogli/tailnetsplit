@@ -286,10 +286,13 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 | killswitch 按网卡拦截非 53 端口（含海外目标）         | ✅ 实测确认（10013）                                                                                        |
 | 补丁 `git apply --check` 通过、`gofmt` 语法通过 | ✅ 确认                                                                                                 |
 | 补丁的完整编译                                | ⚠️ 本机 go 1.27.5 与该提交的 `go-json-experiment` 依赖不匹配（`undefined: json.SkipFunc`，与本补丁无关），需用你平时构建该分支的工具链验证 |
-| `apply` 实际写入路由                         | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写+核对 0.8s）                              |
-| `remove` 摘除路由                           | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.5s）                                                      |
-| 幂等性（连跑两次 `apply`）                     | ✅ 已实测：第二次 0 条差量、2.2s                                                            |
+| `apply` 实际写入路由                         | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写+核对 0.5s，全程 2.7s）                              |
+| `remove` 摘除路由                           | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.2s）                                                      |
+| 幂等性（连跑两次 `apply`）                     | ✅ 已实测：第二次 0 条差量、1.2s                                                            |
 | 双引擎跑通（pwsh 7.6.4 + Windows PowerShell 5.1） | ✅ `status` / `verify` / `apply -DryRun` / `off -DryRun` / `panic -DryRun` / `on -DryRun` 全部实跑 |
+| `-DryRun` 的重复安全（apply/remove/dns）    | ✅ 实测：`dns-restore -DryRun` 前后 NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0，一个写操作都没做 |
+| DLL 缓存被破坏后自愈                          | ✅ 实测：故意写成 8 字节垃圾，自动重编回 11264 B，第二次运行无告警 |
+| `update-cn-list.ps1` 在 PS 5.1 下可用       | ✅ 实测：`Get-BitLength` 与 .NET 5+ 原生 `GetBitLength()` 对拍 15 个边界值全一致，PS 5.1 / 7 结果相同 |
 | 回退路径 `-LegacyNetsh`                    | ✅ 已提权实测：apply 43.2s（写入 18.0s）/ remove 39.5s，6115 条全成功，表复原 72/47 |
 | 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器         | ⚠️ 逻辑上已覆盖（第四节、第十三节），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡            |
 
@@ -404,13 +407,15 @@ git push -u origin main
 
 端到端（含 PowerShell 启动、网卡探测、killswitch 自检）：
 
-| 命令 | 优化前 | 优化后 | `-LegacyNetsh` 回退 |
-| --- | --- | --- | --- |
-| `apply` | 49.3 s | **4.8 s**（其中真正的写入+全量核对 **0.8 s**） | 43.2 s |
-| `apply`（幂等复跑，无差量） | 约 30 s | **2.2 s** | — |
-| `remove` | 47–58 s | **1.5 s** | 39.5 s |
+| 命令 | 优化前 | 优化后（DLL 已缓存） | 首次运行（要编译 C#） | `-LegacyNetsh` 回退 |
+| --- | --- | --- | --- | --- |
+| `apply` | 49.3 s | **2.7 s**（其中真正的写入+全量核对 **0.5 s**） | +2.6 s | 43.2 s |
+| `apply`（幂等复跑，无差量） | 约 30 s | **1.2 s** | — | — |
+| `remove` | 47–58 s | **1.2 s** | +2.6 s | 39.5 s |
 
-`remove` 从 50 秒降到 1.5 秒，对「出问题要马上还原」这个需求意义最大。
+`remove` 从 50 秒降到 1.2 秒，对「出问题要马上还原」这个需求意义最大。
+
+上表是稳态数字（`state\TsRouteApi.ps7.dll` 已存在）。**第一次在别人机器上跑会多 2.6 秒**——那一次要把 C# 编译成 DLL，之后就只走加载。`state\` 被删了也会重新付一次。
 
 ### 15.2 顺带干掉的四条 CIM 慢路径
 
@@ -444,7 +449,7 @@ K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分�
 
 ### 15.4 剩下的开销
 
-`apply` 4.8 秒里，2–3 秒是 PowerShell 启动 + 脚本解析 + `tailscale status` 子进程 + killswitch 自检，这部分与路由条数无关，条数从 6115 涨到 61150 也基本不变。
+`apply` 2.7 秒里，约 2 秒是 PowerShell 启动 + 脚本解析 + `tailscale status` 子进程 + killswitch 自检，这部分与路由条数无关，条数从 6115 涨到 61150 也基本不变。
 
 `watch` 稳态（旧版实测，机制未变）：180s 内 CPU **3.19s（1.77% 单核）**，工作集 **183MB**、峰值 187MB。`watch` 每轮不读整表（用 .NET 枚举网卡，毫秒级），整表只在 `apply`/`status` 读。
 
@@ -457,3 +462,20 @@ K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分�
 - **删除不要自己拼行**：直接拿快照里的原始行去 `DeleteIpForwardEntry2`。metric / scope id 对不上会返回 1168 `NOT_FOUND`。
 
 想自己复核：`apply` 后立刻 `Measure-Command { Get-NetRoute -AddressFamily IPv4 }`，能直接看到 0.3s → 7.7s 的落差；或者对比加 `-LegacyNetsh` 跑一次的时间。
+
+### 15.6 第二轮 review 后修掉的问题
+
+一轮外部 review（Gemini 对照本 commit 提了 8 条）逐条复核后的结果。**只有 4 条是真会咬人的，其余是本机不触发但泛化会踩的隐患**，判据都写在这里：
+
+| 问题 | 触发条件 | 实测判据 |
+| --- | --- | --- |
+| `dns-restore -DryRun` 仍然真删 NRPT、重置网卡 DNS、清缓存 | 任何人跑 `dns-restore -DryRun` | 改前只拦了 `tailscale set` 一行。改后跑一遍：NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0 |
+| 提权时 `-DnsServers` 用逗号拼成单字符串，`-File` 模式不会拆回数组 | 非管理员跑 `dns-domestic`（会走提权） | `-File` 模式下 `"a,b"` 绑成 `@('a,b')` 一个元素，`Set-DnsClientServerAddress` 必失败。入口已加拆分，实测日志从 `8.8.4.4,9.9.9.9` 变成 `8.8.4.4, 9.9.9.9` |
+| 缓存的 DLL 损坏后**永久**退化成 netsh | 杀软隔离、写入截断、CLR 换代 | 把 DLL 改成 8 字节垃圾：旧代码每次加载都失败→全程 netsh；新代码打印 WARN 并从 `.cs` 重编回 11264 B，第二次跑无任何告警 |
+| `update-cn-list.ps1` 用了 `BigInteger.GetBitLength()`，**PS 5.1 没有这个方法** | 别人的机器只有系统自带 5.1 | 5.1 实测抛 `does not contain a method named 'GetBitLength'`。改成自实现 `Get-BitLength`，与 .NET 5+ 原生方法对拍 15 个边界值（含 2^127）全一致 |
+| `unlock` 成功路径的日志写成 `Write-Log "…{0}" -f $x`（括号没包住） | `unlock` 且自检通过 | **不是「报错」，是静默丢参数**：`Write-Log` 是普通函数，未识别参数进 `$args` 不报错，结果日志里 `{0}` 原样打印、`$Error` 也是空的 |
+| MagicDNS 自检用 `$env:COMPUTERNAME` 拼域名 | tailnet 节点名被改过（`tailscale set --hostname` 或后台改名） | 本机 `COMPUTERNAME` 恰好等于节点名，**这条在本机不触发**。别人改名后会解析失败并被误判成「MagicDNS 失效」，把 NRPT 规则撤掉。改用 `status --json` 的 `Self.DNSName` |
+| 驱动把物理网卡标成 `Virtual=TRUE` 时找不到上行 | USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层 | mock 掉物理集合（只给 ifIndex 999）后，旧逻辑空手而归，新逻辑退回关键字过滤选中 Wi-Fi 2 并打 WARN 说明原因 |
+| 风格：API 调用没显式 `[string[]]` | — | `@()` 保证是数组、PowerShell 会自动转，风险为零；统一加上只为一致性 |
+
+另外给 `Write-Log` 加了 `[CmdletBinding()]`。这一条不是修 bug，是**把这个 bug 类堵死**：普通函数会把参数名拼错静默塞进 `$args`，加了之后 `Write-Log "x{0}" -f 'y'` 立刻报 `A parameter cannot be found that matches parameter name 'f'`。加完再跑 status / verify / apply / remove / dns-domestic / dns-restore 六条 DryRun，全部无参数错误，说明仓里没有第二处同类写法。

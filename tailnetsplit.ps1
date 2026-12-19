@@ -63,6 +63,13 @@ param(
     [switch]$Elevated
 )
 
+# Assert-Admin 提权时只能用 `-File` 传参，而 -File 模式不会把 "a,b" 拆成数组，
+# 会当成一个字符串绑进来（于是 $DnsServers 变成 @('a,b')，后面 Set-DnsClientServerAddress 必失败）。
+# 在入口统一拆一次，也顺手兼容用户手写 -DnsServers "1.1.1.1,2.2.2.2"。
+if ($DnsServers.Count -eq 1 -and $DnsServers[0] -match ',') {
+    $DnsServers = @($DnsServers[0] -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
 $ErrorActionPreference = 'Stop'
 $script:Root      = $PSScriptRoot
 $script:DataDir   = Join-Path $Root 'data'
@@ -78,6 +85,10 @@ New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 # ---------------------------------------------------------------- 基础工具
 
 function Write-Log {
+    # [CmdletBinding()] 不是为了 -Verbose，是为了「参数名拼错就报错」：
+    # 普通函数（非 advanced function）会把未识别的参数静默塞进 $args，
+    # 于是 `Write-Log "…{0}" -f $x` 这种写错括号的调用不报错、{0} 原样打印、参数丢失。
+    [CmdletBinding()]
     param([string]$Message, [string]$Level = 'INFO')
     $line = '{0} [{1}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
     switch ($Level) {
@@ -127,6 +138,7 @@ function Assert-Admin {
     if ($AutoUnlock)      { $argList += '-AutoUnlock' }
     if ($RestoreTailscale){ $argList += '-RestoreTailscale' }
     if ($UplinkAlias)     { $argList += @('-UplinkAlias', "`"$UplinkAlias`"") }
+    # -File 只能传标量，所以这里用逗号拼成一个；脚本入口会再拆回数组（见文件顶部）
     if ($DnsServers)      { $argList += @('-DnsServers', ($DnsServers -join ',')) }
     if ($LegacyNetsh)     { $argList += '-LegacyNetsh' }
     $argList += @('-IntervalSeconds', $IntervalSeconds)
@@ -249,6 +261,22 @@ function Get-Uplink {
         }
         $c
     })
+
+    if ($cands.Count -eq 0 -and $null -ne $phys -and $phys.Count -gt 0) {
+        # 少数驱动的 Virtual 属性不准（USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层会把物理网卡标成 TRUE），
+        # 于是物理集合里查不到它，严格模式空手而归。此时退一步：只靠关键字排除
+        # （Tunnel/VPN/TUN/Clash 之类已在上面排掉），并要求真有默认网关。
+        $loose = @(foreach ($ni in $nics) {
+            if (Test-VirtualNic $ni) { continue }
+            $c = New-UplinkCandidate $ni $Family
+            if ($c) { $c }
+        })
+        if ($loose.Count -gt 0) {
+            Write-Log ("物理网卡集合（if {0}）里找不到可用上行，退回关键字过滤，候选：{1}。若非预期请用 -UplinkAlias 指定。" -f `
+                ($phys -join ', '), (($loose | ForEach-Object { $_.Alias }) -join ', ')) 'WARN'
+            $cands = $loose
+        }
+    }
 
     if ($cands.Count -le 1) { return $cands[0] }
 
@@ -388,7 +416,18 @@ function Get-RouteApi {
                     Add-Type -Path $script:RouteApiPath -ErrorAction Stop
                 }
             } else {
-                Add-Type -Path $script:RouteApiDll -ErrorAction Stop
+                try {
+                    Add-Type -Path $script:RouteApiDll -ErrorAction Stop
+                } catch {
+                    # DLL 被截断 / 被杀软隔离 / CLR 换代读不了：删掉重编一次。
+                    # 不做这件事的后果是「每次运行都加载失败 → 永久退化成 netsh（慢 15 倍）」，
+                    # 而且从时间戳看 DLL 比 .cs 新，永远不会触发重编。
+                    Write-Log ("缓存的 {0} 无法加载（{1}），删除后从源码重编一次。" -f `
+                        (Split-Path -Leaf $script:RouteApiDll), $_.Exception.Message) 'WARN'
+                    Remove-Item -LiteralPath $script:RouteApiDll -Force -ErrorAction SilentlyContinue
+                    Add-Type -Path $script:RouteApiPath -OutputAssembly $script:RouteApiDll -ErrorAction SilentlyContinue
+                    Add-Type -Path $script:RouteApiDll -ErrorAction Stop
+                }
             }
         }
         $script:RouteApi = [TsRoute]
@@ -560,8 +599,8 @@ function Invoke-Apply {
     $plan = @{ IPv4 = @(); IPv6 = @() }
     if ($api) {
         # 一条快照就算出差量，不需要逐条查表
-        $plan.IPv4 = @($api::Missing($all4, 'IPv4', [int]$v4.IfIndex, $hop4))
-        if ($v6) { $plan.IPv6 = @($api::Missing($all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop))) }
+        $plan.IPv4 = @($api::Missing([string[]]$all4, 'IPv4', [int]$v4.IfIndex, $hop4))
+        if ($v6) { $plan.IPv6 = @($api::Missing([string[]]$all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop))) }
     } else {
         $table4 = Get-RouteTable IPv4
         foreach ($p in $all4) {
@@ -623,8 +662,8 @@ function Invoke-Apply {
     # 老实现单次 Find-NetRoute 要 540ms（大表），只能抽 35 条；现在整表快照 60ms，4288 条全查。
     $ok4 = 0; $ok6 = 0
     if ($api) {
-        if ($all4.Count -gt 0) { $ok4 = $api::CountMatching($all4, 'IPv4', [int]$v4.IfIndex, $hop4) }
-        if ($v6 -and $all6.Count -gt 0) { $ok6 = $api::CountMatching($all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop)) }
+        if ($all4.Count -gt 0) { $ok4 = $api::CountMatching([string[]]$all4, 'IPv4', [int]$v4.IfIndex, $hop4) }
+        if ($v6 -and $all6.Count -gt 0) { $ok6 = $api::CountMatching([string[]]$all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop)) }
     } else {
         if ($all4.Count -gt 0) {
             $chk4 = Get-RouteTable IPv4
@@ -984,7 +1023,7 @@ function Invoke-Unlock {
     $v4 = Get-Uplink IPv4
     $t = Test-EgressBypass -Uplink $v4
     if ($t.State -eq 'ok') {
-        Write-Log "解锁成功：物理链路直连可用（{0}）" -f $t.Detail
+        Write-Log ("解锁成功：物理链路直连可用（{0}）" -f $t.Detail)
     } else {
         Write-Log ("解锁后自检仍为 {0}（{1}）。说明拦截来自别处，建议改用补丁方案。" -f $t.State, $t.Detail) 'ERROR'
     }
@@ -1053,15 +1092,22 @@ function Invoke-Watch {
 
 # ---------------------------------------------------------------- DNS 分流
 
-function Get-TailnetSuffix {
+function Get-TailnetInfo {
+    <# 返回 tailnet 后缀 + 本机在 tailnet 里的 FQDN。
+       本机的 tailnet 名字可以被 `tailscale set --hostname` 或管理后台改掉，跟 $env:COMPUTERNAME
+       未必一致，所以下面做 MagicDNS 自检必须用这里的 FQDN，不能拿计算机名自己拼 ——
+       拼错会解析失败，被误判成「MagicDNS 已失效」而把 NRPT 规则撤掉。 #>
+    $r = @{ Suffix = $null; SelfFqdn = $null }
     try {
         $j = & tailscale status --json 2>$null | ConvertFrom-Json
         $dns = $j.Self.DNSName                                  # self.example-tailnet.ts.net.
         if ($dns -and $dns.Contains('.')) {
-            return '.' + (($dns.TrimEnd('.') -split '\.', 2)[1])  # .example-tailnet.ts.net
+            $fqdn = $dns.TrimEnd('.')
+            $r.SelfFqdn = $fqdn
+            $r.Suffix   = '.' + (($fqdn -split '\.', 2)[1])      # .example-tailnet.ts.net
         }
     } catch { }
-    return $null
+    return $r
 }
 
 function Invoke-DnsDomestic {
@@ -1069,7 +1115,8 @@ function Invoke-DnsDomestic {
        导致「路由分流了但站点仍被绕到海外」。这里把 DNS 交回国内，MagicDNS 用 NRPT 兜住。 #>
     $v4 = Get-Uplink IPv4
     if (-not $v4) { throw '找不到上行网卡' }
-    $suffix = Get-TailnetSuffix
+    $ti = Get-TailnetInfo
+    $suffix = $ti.Suffix
     Write-Log ("上行 {0}；tailnet 后缀 {1}；国内 DNS {2}" -f $v4.Alias, $suffix, ($DnsServers -join ', '))
 
     if ($DryRun) {
@@ -1090,10 +1137,8 @@ function Invoke-DnsDomestic {
     }
     Clear-DnsClientCache
 
-    if ($suffix) {
-        $magic = $suffix.TrimStart('.')
-        $selfHost = $env:COMPUTERNAME.ToLowerInvariant()
-        $r = Resolve-DnsName ("{0}.{1}" -f $selfHost, $magic) -Type A -QuickTimeout -ErrorAction SilentlyContinue
+    if ($ti.SelfFqdn) {
+        $r = Resolve-DnsName $ti.SelfFqdn -Type A -QuickTimeout -ErrorAction SilentlyContinue
         if (-not $r) {
             Write-Log '关闭 accept-dns 后 100.100.100.100 已不再应答 MagicDNS，已撤回 NRPT 规则（请用 100.x IP 访问 tailnet 设备）。' 'WARN'
             Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
@@ -1111,11 +1156,20 @@ function Invoke-DnsDomestic {
 
 function Invoke-DnsRestore {
     $ruleName = 'TailnetSplit-MagicDNS'
+    # 这个函数全是写操作（删 NRPT、重置网卡 DNS、清缓存），DryRun 必须在最前面拦住。
+    # 旧版只有 tailscale set 那一行判断了 $DryRun，其余三条照常执行 —— 预演反而改了系统配置。
+    if ($DryRun) {
+        Write-Log ("[dry-run] 删除 NRPT 规则 {0}" -f $ruleName)
+        Write-Log '[dry-run] 网卡 DNS 重置为 DHCP'
+        Write-Log '[dry-run] tailscale set --accept-dns=true'
+        Write-Log '[dry-run] 清空 DNS 缓存'
+        return
+    }
     Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
     $v4 = Get-Uplink IPv4
     if ($v4) { Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ResetServerAddresses }
-    if (-not $DryRun) { & tailscale set --accept-dns=true | Out-Null }
+    & tailscale set --accept-dns=true | Out-Null
     Clear-DnsClientCache
     Write-Log 'DNS 已恢复：Tailscale 重新接管解析，网卡 DNS 回到 DHCP。'
 }

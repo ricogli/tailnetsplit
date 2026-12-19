@@ -100,6 +100,24 @@ function Merge-Ranges {
     $out
 }
 
+function Get-BitLength {
+    <# BigInteger 的有效位数（不含符号位）。
+       BigInteger.GetBitLength() 是 .NET 5+ 才有的，Windows PowerShell 5.1（.NET Framework 4.x）
+       没有这个方法，所以用「取最高非零字节再数位」的写法自己实现，5.1 / 7 通用。 #>
+    param([System.Numerics.BigInteger]$Value)
+    if ($Value.Sign -le 0) { return 0 }
+    $bytes = $Value.ToByteArray()          # 小端序，末尾可能有 0x00 填充
+    for ($i = $bytes.Length - 1; $i -ge 0; $i--) {
+        if ($bytes[$i] -ne 0) {
+            $n = 0
+            $b = [int]$bytes[$i]
+            while ($b -gt 0) { $n++; $b = $b -shr 1 }
+            return ($i * 8) + $n
+        }
+    }
+    return 0
+}
+
 function Split-Into-Cidrs {
     <# [Start,End] 按 2 的幂对齐拆成最少 CIDR #>
     param($StartValue, $EndValue, [int]$Bits)
@@ -107,9 +125,9 @@ function Split-Into-Cidrs {
     $e = [System.Numerics.BigInteger]$EndValue
     $out = [System.Collections.Generic.List[object]]::new()
     while ($s -le $e) {
-        $alignBits = if ($s -eq 0) { $Bits } else { ($s -band (-$s)).GetBitLength() - 1 }
+        $alignBits = if ($s -eq 0) { $Bits } else { (Get-BitLength ($s -band (-$s))) - 1 }
         $remain    = $e - $s + 1
-        $fitBits   = $remain.GetBitLength() - 1
+        $fitBits   = (Get-BitLength $remain) - 1
         $sizeBits  = [Math]::Min([int]$alignBits, [int]$fitBits)
         $prefix    = $Bits - $sizeBits
         $out.Add([pscustomobject]@{
