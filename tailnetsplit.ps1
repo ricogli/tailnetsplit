@@ -17,25 +17,42 @@
     apply         写入国内直连路由（需管理员）
     remove        移除本工具写入的路由（需管理员）
     watch         常驻守护：网络/出口变化时自动重算（需管理员）
-    verify        抽样验证分流是否生效（无需管理员）
+    verify        验证分流：先看内核会把每个目的地送到哪块网卡，再真发请求看两个方向
+                  的公网出口 IP 分别是什么，最后给出「配置对但走不通」之类的判定（无需管理员）
+    log           看日志尾部，按 WARN/ERROR 上色（-Lines 控制行数，无需管理员）
     unlock        临时关掉 killswitch（结束 tailscaled 的 /firewall 子进程，需管理员）
     lock          重启 Tailscale 服务恢复 killswitch（需管理员）
     task-install  注册开机自启的守护计划任务（需管理员）
     task-remove   删除该计划任务（需管理员）
 
+.PARAMETER NoProbe
+    verify 时跳过「真发请求测公网 IP」那一步，只看路由命中（不想等网络 / 只想快速看一眼时用）。
+
+.PARAMETER Lines
+    log 动作显示的行数，默认 40。
+
 .EXAMPLE
     pwsh -File .\tailnetsplit.ps1 status
     pwsh -File .\tailnetsplit.ps1 apply
+    pwsh -File .\tailnetsplit.ps1 verify
+    pwsh -File .\tailnetsplit.ps1 verify -NoProbe
+    pwsh -File .\tailnetsplit.ps1 log -Lines 120
     pwsh -File .\tailnetsplit.ps1 watch
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('status', 'apply', 'remove', 'watch', 'verify', 'on', 'off', 'panic',
+    [ValidateSet('status', 'apply', 'remove', 'watch', 'verify', 'log', 'on', 'off', 'panic',
                  'unlock', 'lock', 'dns-domestic', 'dns-restore', 'task-install', 'task-remove')]
     [string]$Action = 'status',
 
     # 只打印计划，不修改系统
     [switch]$DryRun,
+
+    # verify 时跳过「真发请求看公网 IP」这一步（只想看路由命中、不想等网络时用）
+    [switch]$NoProbe,
+
+    # log 动作显示的行数
+    [int]$Lines = 40,
 
     # 即使检测到 killswitch 仍然写路由（默认会拒绝）
     [switch]$Force,
@@ -97,6 +114,19 @@ function Write-Log {
         default { Write-Host $line }
     }
     Add-Content -LiteralPath $script:LogFile -Value $line -Encoding utf8 -ErrorAction SilentlyContinue
+}
+
+function Format-Cell {
+    <# 按「显示宽度」补空格。PowerShell 的 -f 定宽按字符数算，一个汉字算 1，
+       但终端里占 2 列，所以含中文的表格会歪。这里把 U+2E80 以上（CJK/全角）按 2 算。 #>
+    param([string]$Text, [int]$Width)
+    if ($null -eq $Text) { $Text = '' }
+    $w = 0
+    foreach ($ch in $Text.ToCharArray()) {
+        $w += if ([int]$ch -gt 0x2E80) { 2 } else { 1 }
+    }
+    if ($w -lt $Width) { return $Text + (' ' * ($Width - $w)) }
+    return $Text
 }
 
 function Test-Admin {
@@ -370,6 +400,82 @@ function Test-EgressBypass {
         if ($one.State -eq 'ok') { return [pscustomobject]@{ State = 'ok'; Detail = $one.Detail; Source = $src } }
     }
     [pscustomobject]@{ State = $first.State; Detail = $first.Detail; Source = $src }
+}
+
+function Get-PublicEgress {
+    <# 实测「从这个方向出去，公网看到的是谁」。
+       刻意不绑源地址：让内核按路由表决定，测出来的才是真实结果。
+         国内方向 -> 打国内 IP 上的查询服务 -> 命中国内路由 -> 物理链路
+         海外方向 -> 打海外查询服务         -> 走默认路由   -> exit node
+       系统代理一律关掉：代理会改写出站，看到的就不是真实出口了。 #>
+    param([ValidateSet('Domestic', 'Foreign')][string]$Kind, [int]$TimeoutMs = 4000)
+
+    $uris = if ($Kind -eq 'Domestic') {
+        # 先 https（更稳），ip.3322.net 作备份；两个都是国内 IP
+        @('https://myip.ipip.net', 'http://ip.3322.net')
+    } else {
+        @('https://api.ipify.org', 'https://ifconfig.me/ip')
+    }
+
+    # Windows PowerShell 5.1（.NET Framework）默认不加载 System.Net.Http，直接引用会报
+    # 「Unable to find type [System.Net.Http.HttpClientHandler]」。显式加载一次即可（幂等）。
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+    }
+
+    # 5.1 的 .NET Framework 默认可能不带 TLS 1.2，https 端点会直接失败
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor `
+            [System.Net.SecurityProtocolType]::Tls12
+    } catch { }
+
+    $lastErr = '没有可用的查询端点'
+    foreach ($u in $uris) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $handler = $null
+        $client  = $null
+        try {
+            $handler = [System.Net.Http.HttpClientHandler]::new()
+            $handler.UseProxy = $false
+            $handler.AllowAutoRedirect = $true
+            $client = [System.Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromMilliseconds($TimeoutMs)
+            [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'TailnetSplit/1.0 (verify)')
+            $body = $client.GetStringAsync($u).GetAwaiter().GetResult()
+            $sw.Stop()
+            if ($body -match '((?:\d{1,3}\.){3}\d{1,3})') {
+                return [pscustomobject]@{
+                    Kind  = $Kind
+                    Ok    = $true
+                    Ip    = $Matches[1]
+                    Via   = $u
+                    Ms    = [int]$sw.Elapsed.TotalMilliseconds
+                    Error = ''
+                }
+            }
+            $t = ($body -replace '\s+', ' ').Trim()
+            if ($t.Length -gt 60) { $t = $t.Substring(0, 60) }
+            $lastErr = '返回里没有 IPv4，内容是：' + $t
+        } catch {
+            $sw.Stop()
+            $e = $_.Exception
+            while ($e.InnerException) { $e = $e.InnerException }
+            $lastErr = $e.Message
+            # 被 WFP 拦了：换端点也是同样结果，不必再等一个超时
+            if ($lastErr -match 'forbidden by its access permissions|10013') {
+                return [pscustomobject]@{
+                    Kind = $Kind; Ok = $false; Ip = ''; Via = $u
+                    Ms = [int]$sw.Elapsed.TotalMilliseconds; Error = 'blocked — ' + $lastErr
+                }
+            }
+        } finally {
+            if ($client)  { $client.Dispose() }
+            if ($handler) { $handler.Dispose() }
+        }
+    }
+    return [pscustomobject]@{
+        Kind = $Kind; Ok = $false; Ip = ''; Via = ($uris -join ', '); Ms = 0; Error = $lastErr
+    }
 }
 
 # ---------------------------------------------------------------- 路由读写
@@ -927,6 +1033,23 @@ function Show-Status {
         $m = Get-Content -LiteralPath $meta -Raw | ConvertFrom-Json
         Write-Host ("  清单生成时间   : {0}" -f $m.generatedAt)
     }
+
+    Write-Host '== 最近告警 ==' -ForegroundColor Cyan
+    if (Test-Path -LiteralPath $script:LogFile) {
+        # -Tail 500：watch 常驻后日志会很长，扫尾部足够（正常运行时告警很稀少）
+        $bad = @(Get-Content -LiteralPath $script:LogFile -Tail 500 -Encoding utf8 -ErrorAction SilentlyContinue |
+                 Where-Object { $_ -match '\[WARN\]|\[ERROR\]' } | Select-Object -Last 3)
+        if ($bad.Count) {
+            foreach ($b in $bad) { Write-Host ("  {0}" -f $b) -ForegroundColor Yellow }
+        } else {
+            Write-Host '  无（最近 200 行里没有 WARN/ERROR）' -ForegroundColor Green
+        }
+    } else {
+        Write-Host '  还没有日志文件' -ForegroundColor DarkGray
+    }
+    Write-Host ("  看日志         : tailnetsplit.ps1 log -Lines 100") -ForegroundColor DarkGray
+    Write-Host ("  日志文件       : {0}" -f $script:LogFile) -ForegroundColor DarkGray
+    Write-Host ("  结构化状态     : {0}" -f $script:StateFile) -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -934,59 +1057,172 @@ function Invoke-Verify {
     $v4 = Get-Uplink IPv4
     if (-not $v4) { throw '找不到上行网卡' }
 
-    Write-Host ''
-    Write-Host ("按目的地看当前命中的路由（上行应为 {0}，海外应为 Tailscale）：" -f $v4.Alias) -ForegroundColor Cyan
-    $targets = [ordered]@{
-        '223.5.5.5'      = '国内 · 阿里 DNS'
-        '114.114.114.114'= '国内 · 114 DNS'
-        '119.29.29.29'   = '国内 · DNSPod'
-        '180.101.50.242' = '国内 · 百度'
-        '1.1.1.1'        = '海外 · Cloudflare'
-        '8.8.8.8'        = '海外 · Google DNS'
-    }
-    # 出口节点的 100.x 地址从 tailscale status 里取，不写死
     $tsNow = Get-TailscaleState
-    if ($tsNow.ExitNodeIp) { $targets[$tsNow.ExitNodeIp] = 'tailnet · exit node' }
     $names = @{}
     # Get-NetAdapter 本机实测 5.2 秒，直接查 CIM 类只要百来毫秒
     foreach ($a in (Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction SilentlyContinue)) {
         $names[[int]$a.InterfaceIndex] = $a.Name
     }
     $api = Get-RouteApi
+
+    # 键=探针地址，值=@(方向, 说明)
+    $targets = [ordered]@{
+        '223.5.5.5'       = @('国内', '阿里 DNS')
+        '114.114.114.114' = @('国内', '114 DNS')
+        '119.29.29.29'    = @('国内', 'DNSPod')
+        '180.101.50.242'  = @('国内', '百度')
+        '1.1.1.1'         = @('海外', 'Cloudflare')
+        '8.8.8.8'         = @('海外', 'Google DNS')
+    }
+    # 出口节点的 100.x 地址从 tailscale status 里取，不写死
+    if ($tsNow.ExitNodeIp) { $targets[$tsNow.ExitNodeIp] = @('tailnet', 'exit node') }
+
+    # ---- 1. 路由命中 ----
+    Write-Host ''
+    Write-Host '== 1. 路由命中（内核视角：这个目的地会从哪块网卡出去）==' -ForegroundColor Cyan
+    Write-Host ("  {0}{1}{2}{3}" -f (Format-Cell '目的地' 18), (Format-Cell '方向' 8), (Format-Cell '命中接口' 24), '下一跳') -ForegroundColor DarkGray
     foreach ($ip in $targets.Keys) {
+        $dir = $targets[$ip][0]
+        $ifIdx = -1
+        $hop = ''
         if ($api) {
             # 进程内问内核，实测 <1ms/次；Find-NetRoute 在大表下要 540ms
             $br = $api::BestRouteFor($ip)
-            if ($br) {
-                $f = $br.Split('|')
-                $ifIdx = [int]$f[0]
-                $alias = $names[$ifIdx]
-                $color = if ($alias -eq 'Tailscale') { 'Yellow' } else { 'Green' }
-                Write-Host ("  {0,-16} {1,-22} -> {2} (if {3})" -f $ip, $targets[$ip], $alias, $ifIdx) -ForegroundColor $color
-            } else {
-                Write-Host ("  {0,-16} {1,-22} -> 无路由" -f $ip, $targets[$ip]) -ForegroundColor Red
-            }
+            if ($br) { $f = $br.Split('|'); $ifIdx = [int]$f[0]; $hop = $f[1] }
+        } else {
+            $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($r) { $ifIdx = [int]$r.InterfaceIndex; $hop = Format-NextHop $r.NextHop }
+        }
+        if ($ifIdx -lt 0) {
+            Write-Host ("  {0}{1}无路由" -f (Format-Cell $ip 18), (Format-Cell $dir 8)) -ForegroundColor Red
             continue
         }
-        $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($r) {
-            $alias = $names[[int]$r.InterfaceIndex]
-            $color = if ($alias -eq 'Tailscale') { 'Yellow' } else { 'Green' }
-            Write-Host ("  {0,-16} {1,-22} -> {2} (if {3})" -f $ip, $targets[$ip], $alias, $r.InterfaceIndex) -ForegroundColor $color
+        $alias = $names[$ifIdx]
+        if (-not $alias) { $alias = 'if {0}' -f $ifIdx }
+        $isTs = [bool]($alias -match 'Tailscale')
+        $hopTxt = if ($hop -eq '0.0.0.0' -or $hop -eq '::') { '直连（同 tailnet）' } else { $hop }
+
+        if ($dir -eq '国内') {
+            $color = if ($isTs) { 'Red' } else { 'Green' }
+            $tag = if ($isTs) { '   <-- 不对：国内应该走物理网卡' } else { '' }
+        } elseif ($dir -eq '海外') {
+            $color = if ($isTs) { 'Green' } else { 'Yellow' }
+            $tag = if ($isTs) { '' } else { '   <-- 海外也走物理链路？' }
         } else {
-            Write-Host ("  {0,-16} {1,-22} -> 无路由" -f $ip, $targets[$ip]) -ForegroundColor Red
+            $color = 'Yellow'; $tag = ''
+        }
+        Write-Host ("  {0}{1}{2}{3}{4}" -f (Format-Cell $ip 18), (Format-Cell $dir 8),
+            (Format-Cell ("{0} (if {1})" -f $alias, $ifIdx) 24), $hopTxt, $tag) -ForegroundColor $color
+    }
+
+    # ---- 2. 实测出口 ----
+    Write-Host ''
+    Write-Host '== 2. 实测出口（真发 HTTP 请求，看公网看到的是谁）==' -ForegroundColor Cyan
+    $dom = $null
+    $overseas = $null
+    if ($NoProbe) {
+        Write-Host '  已跳过（-NoProbe）' -ForegroundColor DarkGray
+    } else {
+        $dom = Get-PublicEgress -Kind Domestic
+        $overseas = Get-PublicEgress -Kind Foreign
+        Write-Host ("  {0,-8} {1,-24} {2,-17} {3}" -f '方向', '查询端点', '出口公网 IP', '耗时') -ForegroundColor DarkGray
+        foreach ($p in @($dom, $overseas)) {
+            $label = if ($p.Kind -eq 'Domestic') { '国内' } else { '海外' }
+            $ipTxt = if ($p.Ok) { $p.Ip } else { '—' }
+            $msTxt = if ($p.Ok) { "{0} ms" -f $p.Ms } else { '' }
+            Write-Host ("  {0,-8} {1,-24} {2,-17} {3}" -f $label, $p.Via, $ipTxt, $msTxt) `
+                -ForegroundColor $(if ($p.Ok) { 'Green' } else { 'Red' })
+            if (-not $p.Ok) { Write-Host ("      原因：{0}" -f $p.Error) -ForegroundColor Red }
         }
     }
 
+    # ---- 3. 物理链路自检（不经 DNS，纯 IP 直连）----
     $bypass = Test-EgressBypass -Uplink $v4
     Write-Host ''
-    Write-Host ("物理链路自检（源地址 {0}，目标 223.5.5.5/1.1.1.1:443）：{1} {2}" -f $bypass.Source, $bypass.State, $bypass.Detail) `
+    Write-Host '== 3. 物理链路自检（IP 直连，不经 DNS）==' -ForegroundColor Cyan
+    Write-Host ("  {0}  {1}（源地址 {2}，目标 223.5.5.5 / 1.1.1.1:443）" -f $bypass.State, $bypass.Detail, $bypass.Source) `
         -ForegroundColor $(if ($bypass.State -eq 'ok') { 'Green' } else { 'Red' })
     if ($bypass.State -eq 'blocked') {
-        Write-Host '  说明：killswitch 仍在按出站网卡拦截（与目的地无关），包被 WFP 丢掉。见 -Action unlock 或打补丁。' -ForegroundColor Yellow
+        Write-Host '  killswitch 按出站网卡拦截，与目的地无关。要真走物理链路：打补丁，或先 -Action unlock。' -ForegroundColor Yellow
     } elseif ($bypass.State -eq 'timeout') {
-        Write-Host '  说明：两个探针都超时 —— 通常是本机没网或网关不通，与 killswitch 无关。' -ForegroundColor Yellow
+        Write-Host '  两个探针都超时 —— 通常是本机没网或网关不通，与 killswitch 无关。' -ForegroundColor Yellow
     }
+
+    # ---- 4. 结论 ----
+    Write-Host ''
+    Write-Host '== 4. 结论 ==' -ForegroundColor Cyan
+    $table = Get-RouteTable IPv4
+    $cn = @(Get-CnPrefixes IPv4)
+    $okCnt = @($cn | Where-Object {
+        $table[$_] -and [int]$table[$_].ifIndex -eq $v4.IfIndex -and
+        (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop)
+    }).Count
+    Write-Host ("  路由    国内 {0}/{1} 条指向 {2}（gw {3}）" -f $okCnt, $cn.Count, $v4.Alias, $v4.NextHop)
+
+    if ($dom) {
+        if ($dom.Ok) {
+            Write-Host ("  出站    国内 ok，公网 IP {0}" -f $dom.Ip) -ForegroundColor Green
+        } elseif ($dom.Error -match 'blocked|10013|forbidden') {
+            Write-Host '  出站    国内被 killswitch 拦住（路由写对了也出不去）' -ForegroundColor Red
+        } else {
+            Write-Host ("  出站    国内失败：{0}" -f $dom.Error) -ForegroundColor Red
+        }
+    }
+    if ($overseas) {
+        if ($overseas.Ok) {
+            Write-Host ("          海外 ok，公网 IP {0}" -f $overseas.Ip) -ForegroundColor Green
+        } else {
+            Write-Host ("          海外失败：{0}" -f $overseas.Error) -ForegroundColor Red
+        }
+    }
+
+    if ($dom -and $overseas -and $dom.Ok -and $overseas.Ok) {
+        if ($okCnt -eq 0) {
+            # 最常见也最容易被误读的情况：还没 apply，国内也一起绕到海外了
+            Write-Host '  判定    ⚠ 国内路由一条都没写 —— 现在所有流量（含国内）都从 exit node 出去，所以两个方向 IP 相同' -ForegroundColor Yellow
+            Write-Host '          先 apply 做分流，再回来看这一行。' -ForegroundColor Yellow
+        } elseif ($dom.Ip -eq $overseas.Ip) {
+            Write-Host '  判定    ⚠ 路由已写但两个方向出口 IP 相同：exit node 没真正接管默认路由，或它与家宽是同一条出口线路' -ForegroundColor Yellow
+        } else {
+            Write-Host '  判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开' -ForegroundColor Green
+        }
+    } elseif ($dom -and (-not $dom.Ok) -and $bypass.State -eq 'blocked') {
+        Write-Host '  判定    ❌ 配置对但走不通：killswitch 仍在拦物理链路，国内流量实际出不去' -ForegroundColor Red
+    } elseif ($dom -and $dom.Ok -and $okCnt -lt $cn.Count) {
+        Write-Host ("  判定    ⚠ 国内能出去，但路由没写全（{0}/{1}），跑一次 apply 补齐" -f $okCnt, $cn.Count) -ForegroundColor Yellow
+    }
+
+    # 下一步建议：只在确实还没配好、或用户主动跳过实测时给，避免每次唠叨
+    if ($okCnt -eq 0) {
+        Write-Host '  下一步  tailnetsplit.ps1 apply（需管理员）写入国内路由' -ForegroundColor Yellow
+    } elseif ($okCnt -lt $cn.Count) {
+        Write-Host '  下一步  再跑一次 apply 补齐差量' -ForegroundColor Yellow
+    } elseif ($NoProbe) {
+        Write-Host '  下一步  verify（去掉 -NoProbe）看两个方向的真实公网 IP' -ForegroundColor DarkGray
+    }
+    Write-Host ''
+}
+
+function Invoke-Log {
+    <# 看日志尾部。排查时真正有用的是 [WARN] / [ERROR] 那几行，所以按级别上色。 #>
+    if (-not (Test-Path -LiteralPath $script:LogFile)) {
+        Write-Host ("还没有日志文件：{0}" -f $script:LogFile) -ForegroundColor Yellow
+        Write-Host '跑一次 status / apply 就会生成。'
+        return
+    }
+    $take = [Math]::Max(1, $Lines)
+    # 用 -Tail：watch 常驻后日志会长到几万行，整文件读会明显变慢
+    $tail = @(Get-Content -LiteralPath $script:LogFile -Tail $take -Encoding utf8 -ErrorAction SilentlyContinue)
+    Write-Host ''
+    Write-Host ("== {0}" -f $script:LogFile) -ForegroundColor Cyan
+    Write-Host ("   最后 {0} 行（-Lines 可改）" -f $tail.Count) -ForegroundColor DarkGray
+    foreach ($line in $tail) {
+        $c = if ($line -match '\[ERROR\]') { 'Red' } elseif ($line -match '\[WARN\]') { 'Yellow' } else { 'Gray' }
+        Write-Host ("  {0}" -f $line) -ForegroundColor $c
+    }
+    Write-Host ''
+    Write-Host ("  只看告警：Get-Content '{0}' -Tail 300 | Select-String 'WARN|ERROR'" -f $script:LogFile) -ForegroundColor DarkGray
+    Write-Host ("  结构化状态：{0}" -f $script:StateFile) -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -1179,6 +1415,7 @@ function Invoke-DnsRestore {
 switch ($Action) {
     'status'   { Show-Status }
     'verify'   { Invoke-Verify }
+    'log'      { Invoke-Log }
     'apply'    { Assert-Admin '写路由'; Invoke-Apply }
     'remove'   { Assert-Admin '删路由'; Invoke-Remove }
     'on'       { Assert-Admin '启用分流'; Invoke-On }
