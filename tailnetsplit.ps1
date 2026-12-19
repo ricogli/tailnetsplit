@@ -1233,12 +1233,16 @@ function Invoke-Log {
 function Invoke-TaskInstall {
     # 用当前宿主解释器，而不是硬编码 pwsh.exe —— 别人机器上可能只有 Windows PowerShell 5.1
     $hostExe = (Get-Process -Id $PID).Path
-    $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1}' -f $PSCommandPath, $IntervalSeconds)
+    # 必须带 -AutoUnlock：没打补丁的机器上，重启后 killswitch 会跟着 exit node 回来，
+    # 此时 watch 里的 apply 会被 killswitch 检查拒绝，自动分流永远恢复不了。
+    # 打了补丁的机器不会进入 blocked 状态，这段逻辑自然不触发。
+    $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1} -AutoUnlock' -f $PSCommandPath, $IntervalSeconds)
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName 'TailnetSplit' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Log ("已注册计划任务 TailnetSplit（{0} 以 SYSTEM 身份常驻 watch）" -f $hostExe)
+    Write-Log ("已注册计划任务 TailnetSplit（{0} 以 SYSTEM 身份常驻 watch，带 -AutoUnlock）" -f $hostExe)
+    Write-Log '原始（未打补丁）机器上，开机后若 killswitch 拦路，watch 会自己解锁；打了补丁则不会触发。'
     Write-Log ('手动看日志：Get-Content "{0}" -Tail 30' -f $script:LogFile)
 }
 

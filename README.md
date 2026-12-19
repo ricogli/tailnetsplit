@@ -29,7 +29,7 @@
 
 
 
-| 动作（绑定物理源地址 192.0.2.146）      | 结果                  | 说明                                                                          |
+| 动作（绑定物理源地址 192.0.2.146）     | 结果                  | 说明                                                                          |
 | --------------------------- | ------------------- | --------------------------------------------------------------------------- |
 | → 223.5.5.5:53              | **OK，31ms**         | 物理链路本身完全可用（走隧道要 294ms）                                                      |
 | → 114.114.114.114:53        | **OK，39ms**         | 同上                                                                          |
@@ -92,7 +92,7 @@ pwsh -File .\tools\update-cn-list.ps1
 pwsh -File .\tailnetsplit.ps1 status
 pwsh -File .\tailnetsplit.ps1 verify
 
-# 2）解除 killswitch ——二选一
+# 2）解除 killswitch ——二选一。必须先做：第 3 步一旦测到 killswitch 会直接拒绝执行（不是写了没用，是根本不写）
 #    2a. 临时：结束 killswitch 子进程（立即生效，重启/重连后失效）
 pwsh -File .\tailnetsplit.ps1 unlock
 #    2b. 永久：打补丁重编 Tailscale，然后设机器级环境变量（见 patches\README.md）
@@ -100,14 +100,18 @@ pwsh -File .\tailnetsplit.ps1 unlock
 # 3）写路由（管理员；脚本会自己弹 UAC）
 pwsh -File .\tailnetsplit.ps1 apply
 
-# 4）DNS（可选但强烈建议，见第五节）
+# 4）DNS —— 必须做，不是可选项。见第五节：不做这一步，国内查询域名会被解析到海外边缘，
+#    实测「路由 4288/4288 全对、两个方向出口 IP 却是同一个 exit node IP」，等于白做
 pwsh -File .\tailnetsplit.ps1 dns-domestic
 
-# 5）开机常驻守护（管理员）
+# 5）开机常驻守护（管理员）。任务里已带 -AutoUnlock：重启后 killswitch 会跟着 exit node
+#    回来，watch 自己会解开，不需要人工再跑一次
 pwsh -File .\tailnetsplit.ps1 task-install
 ```
 
 `apply` 完成后 `verify` 的期望输出（节选）：
+
+
 
 ```
 == 1. 路由命中 ==
@@ -124,6 +128,14 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 第 2 段会真发两个 HTTP 请求，约 2～6 秒；只想快速看路由时用 `verify -NoProbe`。
 
+**「路由写对了」和「真的能用」是两件事**，实测过两种容易自欺的状态：
+
+| 现象 | 含义 |
+| --- | --- |
+| `apply` 直接报 `killswitch 仍拦截非隧道出站` | 第 2 步没做。路由一条都没写进去，不是写失败 |
+| 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | 第 4 步（`dns-domestic`）没做。国内域名被解析到海外，请求实际走了 exit node |
+| 路由全绿、物理链路自检 `ok`、国内 IP 是家宽 | 这才是配置成功的状态 |
+
 
 
 ***
@@ -134,10 +146,10 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 | 命令                             | 需要管理员 | 作用                                                          |
 | ------------------------------ | ----- | ----------------------------------------------------------- |
-| `status`                       | 否     | 出口节点 / 上行网卡 /killswitch/ 已写路由数 / 清单时间 / 最近 3 条告警                 |
-| `verify`                       | 否     | 四段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定 |
+| `status`                       | 否     | 出口节点 / 上行网卡 /killswitch/ 已写路由数 / 清单时间 / 最近 3 条告警            |
+| `verify`                       | 否     | 四段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定      |
 | `verify -NoProbe`              | 否     | 同上，但跳过发请求那一步，只看路由命中（快）                                      |
-| `log`                          | 否     | 看日志尾部，WARN/ERROR 上色（`-Lines 120` 控制行数）                         |
+| `log`                          | 否     | 看日志尾部，WARN/ERROR 上色（`-Lines 120` 控制行数）                      |
 | `apply`                        | 是     | 按差量写入国内路由（`store=active`，不污染持久路由表）                          |
 | `on`                           | 是     | 总开关置 on：清掉 `PAUSED` 标记并写入路由                                 |
 | `off`                          | 是     | 总开关置 off：写 `PAUSED` 标记 + 摘除全部国内路由（watch 之后空转，不会偷偷写回）        |
@@ -148,9 +160,9 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `lock`                         | 是     | 重启 Tailscale 服务，恢复 killswitch                               |
 | `dns-domestic`                 | 是     | 关闭 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS             |
 | `dns-restore`                  | 是     | 回滚上一行                                                       |
-| `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`）         |
+| `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`）         |
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10~30 倍）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 
@@ -174,6 +186,13 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 | [www.baidu.com](https://www.baidu.com)              | 103.235.47.188                  | 百度海外      |
 
 这些 IP 不在国内清单里，于是「国内站点」会拿到海外 IP，然后被路由到 exit node —— 等于白分流。
+
+**实测对照**（同一份路由，4288/4288 全绿、killswitch 已解除，只差 DNS 这一步）：
+
+| | 第 2 段「实测出口」 |
+| --- | --- |
+| 未做 `dns-domestic` | 国内端口仍是 exit node 的公网 IP，与海外完全相同 |
+| 做了 `dns-domestic` | 国内端口变成家宽公网 IP（85ms），海外端口仍是 exit node IP |
 
 `dns-domestic` 的做法：
 
@@ -224,7 +243,7 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 * **不污染持久路由表**：全部走 `store=active` 语义（易失）。重启 / 换网后由 `watch` 重算，避免「家里写的网关，带到公司后全黑」。
 
-* **写入走 IP Helper API，不走 netsh**：`netsh -f` 每条路由要过一次完整命令行解析，实测 3.2 ms/条，6115 条要 20 s。改成进程内 P/Invoke `CreateIpForwardEntry2` 后，写 6115 条只要 1.5 s、删 0.85 s（详见第十五节）。代码在 `lib/TsRouteApi.cs`，编译结果缓存成 `state\TsRouteApi.ps{N}.dll`（首次编译 2.6 s，之后加载几十毫秒）。`-LegacyNetsh` 可切回老路径。
+* **写入走 IP Helper API，不走 netsh**：`netsh -f` 每条路由要过一次完整命令行解析，实测 3.2 ms / 条，6115 条要 20 s。改成进程内 P/Invoke `CreateIpForwardEntry2` 后，写 6115 条只要 1.5 s、删 0.85 s（详见第十五节）。代码在 `lib/TsRouteApi.cs`，编译结果缓存成 `state\TsRouteApi.ps{N}.dll`（首次编译 2.6 s，之后加载几十毫秒）。`-LegacyNetsh` 可切回老路径。
 
 * **成败以路由表复检为准**：不解析 netsh 输出（输出是本地化的）。复检是「读一次整表 + 对整份清单核对」，不是抽 35 条 —— 读整表用 `GetIpForwardTable2`，4360 条只要 60 ms（`Get-NetRoute` 要 7.7 s）。
 
@@ -288,24 +307,24 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 
 
-| 环节                                     | 状态                                                                                                   |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| exit node 吃全部流量（0/0 + ::/0 + DNS）      | ✅ 实测确认                                                                                               |
-| 物理链路本身可用（绑定源地址 53 端口直连 31ms）           | ✅ 实测确认                                                                                               |
-| killswitch 按网卡拦截非 53 端口（含海外目标）         | ✅ 实测确认（10013）                                                                                        |
-| 补丁 `git apply --check` 通过、`gofmt` 语法通过 | ✅ 确认                                                                                                 |
-| 补丁的完整编译                                | ⚠️ 本机 go 1.27.5 与该提交的 `go-json-experiment` 依赖不匹配（`undefined: json.SkipFunc`，与本补丁无关），需用你平时构建该分支的工具链验证 |
-| `apply` 实际写入路由                         | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写+核对 0.5s，全程 2.7s）                              |
-| `remove` 摘除路由                           | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.2s）                                                      |
-| 幂等性（连跑两次 `apply`）                     | ✅ 已实测：第二次 0 条差量、1.2s                                                            |
-| 双引擎跑通（pwsh 7.6.4 + Windows PowerShell 5.1） | ✅ `status` / `verify` / `apply -DryRun` / `off -DryRun` / `panic -DryRun` / `on -DryRun` 全部实跑 |
-| `-DryRun` 的重复安全（apply/remove/dns）    | ✅ 实测：`dns-restore -DryRun` 前后 NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0，一个写操作都没做 |
-| DLL 缓存被破坏后自愈                          | ✅ 实测：故意写成 8 字节垃圾，自动重编回 11264 B，第二次运行无告警 |
-| `verify` 的出口实测（真发 HTTP）               | ✅ 实测两种状态：路由未写时两方向返回同一个 exit node IP（判定为「国内也在绕海外」）；写入后国内 blocked、海外仍通（判定为「配置对但走不通」） |
-| `status` 告警摘要 / `log` 动作               | ✅ 实测：`status` 末尾列出最近 3 条 WARN 并打印日志与 `state.json` 路径；`log -Lines 6` 正常着色输出 |
-| `update-cn-list.ps1` 在 PS 5.1 下可用       | ✅ 实测：`Get-BitLength` 与 .NET 5+ 原生 `GetBitLength()` 对拍 15 个边界值全一致，PS 5.1 / 7 结果相同 |
-| 回退路径 `-LegacyNetsh`                    | ✅ 已提权实测：apply 43.2s（写入 18.0s）/ remove 39.5s，6115 条全成功，表复原 72/47 |
-| 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器         | ⚠️ 逻辑上已覆盖（第四节、第十三节），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡            |
+| 环节                                         | 状态                                                                                                   |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------- |
+| exit node 吃全部流量（0/0 + ::/0 + DNS）          | ✅ 实测确认                                                                                               |
+| 物理链路本身可用（绑定源地址 53 端口直连 31ms）               | ✅ 实测确认                                                                                               |
+| killswitch 按网卡拦截非 53 端口（含海外目标）             | ✅ 实测确认（10013）                                                                                        |
+| 补丁 `git apply --check` 通过、`gofmt` 语法通过     | ✅ 确认                                                                                                 |
+| 补丁的完整编译                                    | ⚠️ 本机 go 1.27.5 与该提交的 `go-json-experiment` 依赖不匹配（`undefined: json.SkipFunc`，与本补丁无关），需用你平时构建该分支的工具链验证 |
+| `apply` 实际写入路由                             | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写 + 核对 0.5s，全程 2.7s）                            |
+| `remove` 摘除路由                              | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.2s）                                                                   |
+| 幂等性（连跑两次 `apply`）                          | ✅ 已实测：第二次 0 条差量、1.2s                                                                                 |
+| 双引擎跑通（pwsh 7.6.4 + Windows PowerShell 5.1） | ✅ `status` / `verify` / `apply -DryRun` / `off -DryRun` / `panic -DryRun` / `on -DryRun` 全部实跑        |
+| `-DryRun` 的重复安全（apply/remove/dns）          | ✅ 实测：`dns-restore -DryRun` 前后 NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0，一个写操作都没做                        |
+| DLL 缓存被破坏后自愈                               | ✅ 实测：故意写成 8 字节垃圾，自动重编回 11264 B，第二次运行无告警                                                              |
+| `verify` 的出口实测（真发 HTTP）                    | ✅ 实测两种状态：路由未写时两方向返回同一个 exit node IP（判定为「国内也在绕海外」）；写入后国内 blocked、海外仍通（判定为「配置对但走不通」）                   |
+| `status` 告警摘要 / `log` 动作                   | ✅ 实测：`status` 末尾列出最近 3 条 WARN 并打印日志与 `state.json` 路径；`log -Lines 6` 正常着色输出                           |
+| `update-cn-list.ps1` 在 PS 5.1 下可用          | ✅ 实测：`Get-BitLength` 与 .NET 5+ 原生 `GetBitLength()` 对拍 15 个边界值全一致，PS 5.1 / 7 结果相同                     |
+| 回退路径 `-LegacyNetsh`                        | ✅ 已提权实测：apply 43.2s（写入 18.0s）/remove 39.5s，6115 条全成功，表复原 72/47                                       |
+| 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器             | ⚠️ 逻辑上已覆盖（第四节、第十三节），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡                                     |
 
 跑完 `apply` 后，用 `verify` 的三条判据自证：国内 IP → 物理网卡、海外 IP → Tailscale、物理链路自检 `ok`。
 
@@ -315,7 +334,9 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 想知道「到底走哪条路、实际从哪出去」，用这三个，不用猜：
 
-**`verify` —— 四段式体检（推荐先跑这个）**
+`verify`**&#x20;—— 四段式体检（推荐先跑这个）**
+
+
 
 ```
 == 1. 路由命中（内核视角：这个目的地会从哪块网卡出去）==
@@ -348,26 +369,30 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 `verify -NoProbe` 跳过第 2 段，只看路由，秒回。
 
-**`status` —— 一屏现状 + 最近 3 条告警**
+`status`**&#x20;—— 一屏现状 + 最近 3 条告警**
 
-除了开关/exit node/上行/已写路由数，末尾会列出最近 500 行日志里的 WARN/ERROR（最多 3 条），并打印日志与 `state.json` 的完整路径。
+除了开关 /exit node / 上行 / 已写路由数，末尾会列出最近 500 行日志里的 WARN/ERROR（最多 3 条），并打印日志与 `state.json` 的完整路径。
 
-**`log` —— 直接看日志尾部**
+`log`**&#x20;—— 直接看日志尾部**
 
 `tailnetsplit.ps1 log`（默认 40 行），`log -Lines 120` 看更多。`[WARN]` 黄色、`[ERROR]` 红色，扫一遍就知道发生过什么。
 
 文件位置（都在 `state\`，已 gitignore）：
 
-| 文件 | 内容 |
-| --- | --- |
-| `tailnetsplit.log` | 全部动作日志，一行一条，带时间戳和级别 |
-| `state.json` | 上次 apply 的结构化结果：上行、计划/实际写入条数、核对通过数、耗时、`mode`（api/netsh） |
-| `PAUSED` | 存在即表示总开关已 off |
-| `TsRouteApi.ps7.dll` | C# 编译缓存，删掉只会触发一次 2.6 秒重编译 |
+
+
+| 文件                   | 内容                                                        |
+| -------------------- | --------------------------------------------------------- |
+| `tailnetsplit.log`   | 全部动作日志，一行一条，带时间戳和级别                                       |
+| `state.json`         | 上次 apply 的结构化结果：上行、计划 / 实际写入条数、核对通过数、耗时、`mode`（api/netsh） |
+| `PAUSED`             | 存在即表示总开关已 off                                             |
+| `TsRouteApi.ps7.dll` | C# 编译缓存，删掉只会触发一次 2.6 秒重编译                                 |
 
 ### 12.2 一秒还原：三个粒度
 
 按「恢复速度」排序：
+
+
 
 | 命 令                              | 恢复时间       | 做了什么                                                 | 什么时候用                                |
 | -------------------------------- | ---------- | ---------------------------------------------------- | ------------------------------------ |
@@ -389,6 +414,8 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 最彻底的卸载顺序：`off` → `task-remove` → 需要的话还原 Tailscale（`[Environment]::SetEnvironmentVariable('TS_ALLOW_NON_DEFAULT_ROUTES',$null,'Machine')` + 重启服务）。
 
+
+
 ***
 
 ## 十三、泛化：搬到别人的 Windows 上会怎样
@@ -397,12 +424,12 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 
 
-| 顺序 | 判据                                         | 解决什么                                             |
-| -- | ------------------------------------------ | ------------------------------------------------ |
-| 1  | `-UplinkAlias` 显式指定                       | 上面全猜错时的人工兜底（名字同网卡属性里的 Name，也就是「网络连接」里显示的名字） |
+| 顺序 | 判据                                                                              | 解决什么                                                       |
+| -- | ------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| 1  | `-UplinkAlias` 显式指定                                                             | 上面全猜错时的人工兜底（名字同网卡属性里的 Name，也就是「网络连接」里显示的名字）                |
 | 2  | 物理网卡集合（`MSFT_NetAdapter.Virtual=False`，5 分钟缓存；老系统退回 `Get-NetAdapter -Physical`） | 排除 Clash/mihomo、WireGuard/Wintun、Hyper-V、VMware 这些伪装成网卡的隧道 |
-| 3  | 名称/描述关键字排除 + `NetworkInterfaceType = Tunnel` | 第 2 层查不到时（没有 CIM / 没有 NetAdapter 模块）退化用它 |
-| 4  | 必须「有该族网关」且网关不是 `198.18.x`/`198.19.x`      | 假网关（TUN 的默认路由）写进去只会黑洞                           |
+| 3  | 名称 / 描述关键字排除 + `NetworkInterfaceType = Tunnel`                                  | 第 2 层查不到时（没有 CIM / 没有 NetAdapter 模块）退化用它                   |
+| 4  | 必须「有该族网关」且网关不是 `198.18.x`/`198.19.x`                                            | 假网关（TUN 的默认路由）写进去只会黑洞                                      |
 
 只有在**该族里能当上行的候选多于一个**时，才去查 `InterfaceMetric` 取最小的一条（也就是系统自己会选的那条）—— `Get-NetIPInterface` 首次要 4.2 秒，单网卡机器不值得为它付这个钱。
 
@@ -410,22 +437,24 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 
 
-| 场景                        | 结果                                                       |
-| ------------------------- | -------------------------------------------------------- |
-| 有线 + 无线都在用（本机）            | 按度量值选（有线的度量通常更小）；插拔网线时 `watch` 30 秒内自动重算               |
-| 只有有线 / 只有无线               | 正常，选到唯一那条                                                |
-| 几块物理网卡（双口主板、USB 网卡）       | 度量最小的胜出；想固定就 `-UplinkAlias`                              |
-| 装着 Clash / v2rayN / WireGuard | 它们的 TUN 会被第 2、3、4 层拦下；不会把 4000+ 条路由写进假网卡                  |
-| 没有 IPv6（或运营商不给）           | `Get-Uplink IPv6` 返回空，只写 IPv4 部分，不报错                     |
-| 只有 Windows PowerShell 5.1  | 已验证可跑（`status`/`apply -DryRun`/`off -DryRun` 双引擎实跑过）     |
-| 网卡被改名（`Wi-Fi 2` → `WLAN`） | `state.json` 里的旧网卡名失效时，`remove`/`off` 会退回「当前上行」再匹配一遍，仍能摘干净 |
-| 开机早期还没有网络                 | `watch` 记一条日志后空转等待，不刷错误                                  |
+| 场景                           | 结果                                                         |
+| ---------------------------- | ---------------------------------------------------------- |
+| 有线 + 无线都在用（本机）               | 按度量值选（有线的度量通常更小）；插拔网线时 `watch` 30 秒内自动重算                   |
+| 只有有线 / 只有无线                  | 正常，选到唯一那条                                                  |
+| 几块物理网卡（双口主板、USB 网卡）          | 度量最小的胜出；想固定就 `-UplinkAlias`                                |
+| 装着 Clash /v2rayN / WireGuard | 它们的 TUN 会被第 2、3、4 层拦下；不会把 4000+ 条路由写进假网卡                   |
+| 没有 IPv6（或运营商不给）              | `Get-Uplink IPv6` 返回空，只写 IPv4 部分，不报错                       |
+| 只有 Windows PowerShell 5.1    | 已验证可跑（`status`/`apply -DryRun`/`off -DryRun` 双引擎实跑过）       |
+| 网卡被改名（`Wi-Fi 2` → `WLAN`）    | `state.json` 里的旧网卡名失效时，`remove`/`off` 会退回「当前上行」再匹配一遍，仍能摘干净 |
+| 开机早期还没有网络                    | `watch` 记一条日志后空转等待，不刷错误                                    |
 
 `apply` 前还会做两个合理性检查（只告警不阻止）：该网卡上确实存在 IPv4 默认路由；网关 ping 得通。任一条不过，先把 `off` 记在手边。
 
-已知的不可泛化点（诚实说明）：**IPv6 的 `fe80::` 链路本地下一跳**在写路由时必须带上出接口索引（scope id），脚本已经在 `lib\TsRouteApi.cs` 里按 `fe80::/10` 自动补上；但如果对方机器上同一个前缀已有 VPN 下发的路由，本工具写的是同前缀的另一条（不同接口），Windows 会按度量挑 —— 想强制走本地就调小该接口度量，或把 VPN 路由的度量放大。
+已知的不可泛化点（诚实说明）：**IPv6 的&#x20;**`fe80::`**&#x20;链路本地下一跳**在写路由时必须带上出接口索引（scope id），脚本已经在 `lib\TsRouteApi.cs` 里按 `fe80::/10` 自动补上；但如果对方机器上同一个前缀已有 VPN 下发的路由，本工具写的是同前缀的另一条（不同接口），Windows 会按度量挑 —— 想强制走本地就调小该接口度量，或把 VPN 路由的度量放大。
 
 别人机器上的落地步骤只有三步：`status` 看选中的是哪块网卡 → 不对就 `-UplinkAlias` → `apply`。
+
+
 
 ***
 
@@ -433,23 +462,29 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 已初始化为 git 仓库，分支 `main`，含一次初始提交（12 个文件）。
 
+
+
 ```
 # 推到你自己的仓库
 git remote add origin git@github.com:<你的账号>/tailnetsplit.git
 git push -u origin main
 ```
 
-
-
 三条入库约定：
 
+
+
 1. `.gitattributes` 写 `* text=auto eol=lf`，**强制 LF 入库**。原因是 `patches\*.patch` 一旦被 CRLF 污染，在别人的 Linux/macOS 或 WSL 上 `git apply` 就有概率失败；`.ps1` 用 LF 对 PowerShell 5.1 和 7 都没有影响（已实测）。
-2. `state\`（运行状态、日志、`PAUSED` 标记）与 `*.log` 在 `.gitignore` 里，不入库 —— 里面的网卡名/IP 是本机私货。
+
+2. `state\`（运行状态、日志、`PAUSED` 标记）与 `*.log` 在 `.gitignore` 里，不入库 —— 里面的网卡名 / IP 是本机私货。
+
 3. 仓库里的内网地址是**脱敏后的占位值**：网段用 RFC 5737 文档地址（`192.0.2.0/24`）、tailnet 用 `example-tailnet.ts.net`、出口节点用 `exit-node`。照着数字抄不会通，但结论和判断依据不受影响。`verify` 里的出口节点 IP 是运行时从 `tailscale status --json` 取的，代码里没有写死。
 
 许可证：MIT（见 `LICENSE`）。
 
 `data\` 两个清单（约 105KB）是随仓库走的，克隆下来直接能 `apply`，不必先联网拉清单；想更新就 `tools\update-cn-list.ps1` 再提交。
+
+
 
 ***
 
@@ -459,42 +494,48 @@ git push -u origin main
 
 ### 15.1 从 netsh 换成 IP Helper API（核心优化）
 
-`netsh -f` 本质是「把每行命令解析一遍，再逐条调 `CreateIpForwardEntry`」。6115 条就要 6115 次命令行解析，实测 3.2 ms/条。既然底层就是这个 API，不如直接调它，跳过命令行。
+`netsh -f` 本质是「把每行命令解析一遍，再逐条调 `CreateIpForwardEntry`」。6115 条就要 6115 次命令行解析，实测 3.2 ms / 条。既然底层就是这个 API，不如直接调它，跳过命令行。
 
 改成 `lib/TsRouteApi.cs`（P/Invoke `CreateIpForwardEntry2` / `GetIpForwardTable2` / `GetBestRoute2`）后，同一台机器同一天的对比：
 
-| 项目 | netsh 版 | IP Helper API 版 | 提升 |
-| --- | --- | --- | --- |
-| 写 6115 条（4288 v4 + 1827 v6） | 21.0 s | **1.52 s**（v4 0.14 ms/条、v6 0.51 ms/条） | 14× |
-| 删 6115 条 | 47–58 s | **0.85 s** | 60× |
-| 读整表（4360 条） | 7.7–9.4 s | **0.06 s** | 130× |
-| 单次查「某目的地走哪条路由」 | 540 ms（`Find-NetRoute`） | **< 1 ms**（`GetBestRoute2`） | 500×+ |
+
+
+| 项目                          | netsh 版                 | IP Helper API 版                           | 提升    |
+| --------------------------- | ----------------------- | ----------------------------------------- | ----- |
+| 写 6115 条（4288 v4 + 1827 v6） | 21.0 s                  | **1.52 s**（v4 0.14 ms / 条、v6 0.51 ms / 条） | 14×   |
+| 删 6115 条                    | 47–58 s                 | **0.85 s**                                | 60×   |
+| 读整表（4360 条）                 | 7.7–9.4 s               | **0.06 s**                                | 130×  |
+| 单次查「某目的地走哪条路由」              | 540 ms（`Find-NetRoute`） | **< 1 ms**（`GetBestRoute2`）               | 500×+ |
 
 端到端（含 PowerShell 启动、网卡探测、killswitch 自检）：
 
-| 命令 | 优化前 | 优化后（DLL 已缓存） | 首次运行（要编译 C#） | `-LegacyNetsh` 回退 |
-| --- | --- | --- | --- | --- |
-| `apply` | 49.3 s | **2.7 s**（其中真正的写入+全量核对 **0.5 s**） | +2.6 s | 43.2 s |
-| `apply`（幂等复跑，无差量） | 约 30 s | **1.2 s** | — | — |
-| `remove` | 47–58 s | **1.2 s** | +2.6 s | 39.5 s |
+
+
+| 命令                | 优化前     | 优化后（DLL 已缓存）                        | 首次运行（要编译 C#） | `-LegacyNetsh` 回退 |
+| ----------------- | ------- | ----------------------------------- | ------------ | ----------------- |
+| `apply`           | 49.3 s  | **2.7 s**（其中真正的写入 + 全量核对 **0.5 s**） | +2.6 s       | 43.2 s            |
+| `apply`（幂等复跑，无差量） | 约 30 s  | **1.2 s**                           | —            | —                 |
+| `remove`          | 47–58 s | **1.2 s**                           | +2.6 s       | 39.5 s            |
 
 `remove` 从 50 秒降到 1.2 秒，对「出问题要马上还原」这个需求意义最大。
 
-上表是稳态数字（`state\TsRouteApi.ps7.dll` 已存在）。**第一次在别人机器上跑会多 2.6 秒**——那一次要把 C# 编译成 DLL，之后就只走加载。`state\` 被删了也会重新付一次。
+上表是稳态数字（`state\TsRouteApi.ps7.dll` 已存在）。**第一次在别人机器上跑会多 2.6 秒**—— 那一次要把 C# 编译成 DLL，之后就只走加载。`state\` 被删了也会重新付一次。
 
 ### 15.2 顺带干掉的四条 CIM 慢路径
 
 profiling 时发现 apply 的 10 秒里只有 1.5 秒在写路由，其余全在几条「顺手写的 PowerShell cmdlet」上。同一台机器实测（新进程内首次）：
 
-| 调用 | 耗时 | 换成什么 | 现在 |
-| --- | --- | --- | --- |
-| `Add-Type`（每次重编译 C#） | 2.6 s | 编译成 DLL 缓存进 `state\` | ~50 ms |
-| `Get-NetAdapter` | 5.2 s | `Get-CimInstance MSFT_NetAdapter -Filter "Virtual=FALSE"` | 157 ms |
-| `Get-NetAdapter -Physical` | 4.9 s | 同上 | 157 ms |
-| `Get-NetIPInterface` | 4.2 s | 只在「多块物理网卡都能当上行」时才调 | 1 卡机器 0 |
-| `Test-Connection -Count 1`（ICMP 被拦） | 4.0 s（超时） | .NET `Ping` 带 800ms 超时 | ≤0.8 s |
-| `Get-NetIPAddress`（取源地址） | 2–4 s | 枚举网卡时顺手带出来 | 0 |
-| `Get-CimInstance Win32_Process` | 1.0 s | 先 `Get-Process` 快速筛，没有就返回 | 0 |
+
+
+| 调用                                  | 耗时        | 换成什么                                                      | 现在      |
+| ----------------------------------- | --------- | --------------------------------------------------------- | ------- |
+| `Add-Type`（每次重编译 C#）                | 2.6 s     | 编译成 DLL 缓存进 `state\`                                      | \~50 ms |
+| `Get-NetAdapter`                    | 5.2 s     | `Get-CimInstance MSFT_NetAdapter -Filter "Virtual=FALSE"` | 157 ms  |
+| `Get-NetAdapter -Physical`          | 4.9 s     | 同上                                                        | 157 ms  |
+| `Get-NetIPInterface`                | 4.2 s     | 只在「多块物理网卡都能当上行」时才调                                        | 1 卡机器 0 |
+| `Test-Connection -Count 1`（ICMP 被拦） | 4.0 s（超时） | .NET `Ping` 带 800ms 超时                                    | ≤0.8 s  |
+| `Get-NetIPAddress`（取源地址）            | 2–4 s     | 枚举网卡时顺手带出来                                                | 0       |
+| `Get-CimInstance Win32_Process`     | 1.0 s     | 先 `Get-Process` 快速筛，没有就返回                                 | 0       |
 
 注意 `Add-Type` 缓存是**按 PowerShell 大版本**分文件存的（`TsRouteApi.ps7.dll` / `.ps51.dll`），因为 5.1 和 7 的 CLR 不通用。DLL 放在 `state\`（已 gitignore），删掉只会触发一次 2.6 s 重编译。
 
@@ -502,12 +543,14 @@ profiling 时发现 apply 的 10 秒里只有 1.5 秒在写路由，其余全在
 
 试过了，没戏（`state\aggregate-analysis.ps1`，纯计算不提权）：
 
-| 允许误伤 | 条数 | 降幅 | 误伤地址数 |
-| --- | --- | --- | --- |
-| 0（K=0） | 4288 | — | 0 |
-| 0.021% | 4014 | -6.4% | 58,624 |
-| 0.105% | 3704 | -13.6% | 300,032 |
-| 0.529% | 3338 | -22% | 1,510,144 |
+
+
+| 允许误伤      | 条数       | 降幅       | 误伤地址数          |
+| --------- | -------- | -------- | -------------- |
+| 0（K=0）    | 4288     | —        | 0              |
+| 0.021%    | 4014     | -6.4%    | 58,624         |
+| 0.105%    | 3704     | -13.6%   | 300,032        |
+| 0.529%    | 3338     | -22%     | 1,510,144      |
 | **9.34%** | **2500** | **-42%** | **26,678,272** |
 
 K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分解，没有压缩空间。想砍一半条数得容忍近 10% 的国内地址走海外 —— 那这个工具就没意义了。**所以优化只能落在单条成本上。**
@@ -520,11 +563,17 @@ K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分�
 
 ### 15.5 实测暴露并修掉的 bug（都是跑出来的，不是推出来的）
 
-- **`remove` 在有路由时直接抛异常**，一条都摘不掉。原因：`('{0}|{1}' -f [int]$r.ifIndex, (Format-NextHop $r.NextHop))` 这种写法放在方法实参或下标里时，逗号被解析成参数分隔符，`-f` 只拿到一个参数。之前的 `-DryRun` 因为表里恰好没有这些路由、短路求值跳过了这一句，把 bug 藏住了。
-- **`watch` 的失败重试没有上限**：killswitch 没解除时每轮都尝试写并失败，10s 间隔下 CPU 7.5% 单核、日志每轮刷 5 行 ERROR。改成指数退避（10s → 20s → 40s … 封顶 5 分钟）+ 单行错误。
-- **老 API `CreateIpForwardEntry` 不接受 `Metric=0`**，返回 160 `ERROR_BAD_ARGUMENTS`。必须用 `CreateIpForwardEntry2`（`Metric=0` 表示「由系统按接口度量算」，与 netsh 默认行为一致）。
-- **IPv6 link-local 下一跳必须带 scope id**：`fe80::/10` 的 `SOCKADDR_INET` 要把 scope id（偏移 24）填成出接口索引，否则写进去的路由不可用。
-- **删除不要自己拼行**：直接拿快照里的原始行去 `DeleteIpForwardEntry2`。metric / scope id 对不上会返回 1168 `NOT_FOUND`。
+
+
+* `remove`**&#x20;在有路由时直接抛异常**，一条都摘不掉。原因：`('{0}|{1}' -f [int]$r.ifIndex, (Format-NextHop $r.NextHop))` 这种写法放在方法实参或下标里时，逗号被解析成参数分隔符，`-f` 只拿到一个参数。之前的 `-DryRun` 因为表里恰好没有这些路由、短路求值跳过了这一句，把 bug 藏住了。
+
+* `watch`**&#x20;的失败重试没有上限**：killswitch 没解除时每轮都尝试写并失败，10s 间隔下 CPU 7.5% 单核、日志每轮刷 5 行 ERROR。改成指数退避（10s → 20s → 40s … 封顶 5 分钟）+ 单行错误。
+
+* **老 API&#x20;**`CreateIpForwardEntry`**&#x20;不接受&#x20;**`Metric=0`，返回 160 `ERROR_BAD_ARGUMENTS`。必须用 `CreateIpForwardEntry2`（`Metric=0` 表示「由系统按接口度量算」，与 netsh 默认行为一致）。
+
+* **IPv6 link-local 下一跳必须带 scope id**：`fe80::/10` 的 `SOCKADDR_INET` 要把 scope id（偏移 24）填成出接口索引，否则写进去的路由不可用。
+
+* **删除不要自己拼行**：直接拿快照里的原始行去 `DeleteIpForwardEntry2`。metric /scope id 对不上会返回 1168 `NOT_FOUND`。
 
 想自己复核：`apply` 后立刻 `Measure-Command { Get-NetRoute -AddressFamily IPv4 }`，能直接看到 0.3s → 7.7s 的落差；或者对比加 `-LegacyNetsh` 跑一次的时间。
 
@@ -532,15 +581,17 @@ K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分�
 
 一轮外部 review（Gemini 对照本 commit 提了 8 条）逐条复核后的结果。**只有 4 条是真会咬人的，其余是本机不触发但泛化会踩的隐患**，判据都写在这里：
 
-| 问题 | 触发条件 | 实测判据 |
-| --- | --- | --- |
-| `dns-restore -DryRun` 仍然真删 NRPT、重置网卡 DNS、清缓存 | 任何人跑 `dns-restore -DryRun` | 改前只拦了 `tailscale set` 一行。改后跑一遍：NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0 |
-| 提权时 `-DnsServers` 用逗号拼成单字符串，`-File` 模式不会拆回数组 | 非管理员跑 `dns-domestic`（会走提权） | `-File` 模式下 `"a,b"` 绑成 `@('a,b')` 一个元素，`Set-DnsClientServerAddress` 必失败。入口已加拆分，实测日志从 `8.8.4.4,9.9.9.9` 变成 `8.8.4.4, 9.9.9.9` |
-| 缓存的 DLL 损坏后**永久**退化成 netsh | 杀软隔离、写入截断、CLR 换代 | 把 DLL 改成 8 字节垃圾：旧代码每次加载都失败→全程 netsh；新代码打印 WARN 并从 `.cs` 重编回 11264 B，第二次跑无任何告警 |
-| `update-cn-list.ps1` 用了 `BigInteger.GetBitLength()`，**PS 5.1 没有这个方法** | 别人的机器只有系统自带 5.1 | 5.1 实测抛 `does not contain a method named 'GetBitLength'`。改成自实现 `Get-BitLength`，与 .NET 5+ 原生方法对拍 15 个边界值（含 2^127）全一致 |
-| `unlock` 成功路径的日志写成 `Write-Log "…{0}" -f $x`（括号没包住） | `unlock` 且自检通过 | **不是「报错」，是静默丢参数**：`Write-Log` 是普通函数，未识别参数进 `$args` 不报错，结果日志里 `{0}` 原样打印、`$Error` 也是空的 |
-| MagicDNS 自检用 `$env:COMPUTERNAME` 拼域名 | tailnet 节点名被改过（`tailscale set --hostname` 或后台改名） | 本机 `COMPUTERNAME` 恰好等于节点名，**这条在本机不触发**。别人改名后会解析失败并被误判成「MagicDNS 失效」，把 NRPT 规则撤掉。改用 `status --json` 的 `Self.DNSName` |
-| 驱动把物理网卡标成 `Virtual=TRUE` 时找不到上行 | USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层 | mock 掉物理集合（只给 ifIndex 999）后，旧逻辑空手而归，新逻辑退回关键字过滤选中 Wi-Fi 2 并打 WARN 说明原因 |
-| 风格：API 调用没显式 `[string[]]` | — | `@()` 保证是数组、PowerShell 会自动转，风险为零；统一加上只为一致性 |
 
-另外给 `Write-Log` 加了 `[CmdletBinding()]`。这一条不是修 bug，是**把这个 bug 类堵死**：普通函数会把参数名拼错静默塞进 `$args`，加了之后 `Write-Log "x{0}" -f 'y'` 立刻报 `A parameter cannot be found that matches parameter name 'f'`。加完再跑 status / verify / apply / remove / dns-domestic / dns-restore 六条 DryRun，全部无参数错误，说明仓里没有第二处同类写法。
+
+| 问题                                                                    | 触发条件                                             | 实测判据                                                                                                                         |
+| --------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `dns-restore -DryRun` 仍然真删 NRPT、重置网卡 DNS、清缓存                          | 任何人跑 `dns-restore -DryRun`                       | 改前只拦了 `tailscale set` 一行。改后跑一遍：NRPT 0→0、网卡 DNS 8.8.8.8→8.8.8.8、缓存 0→0                                                        |
+| 提权时 `-DnsServers` 用逗号拼成单字符串，`-File` 模式不会拆回数组                          | 非管理员跑 `dns-domestic`（会走提权）                       | `-File` 模式下 `"a,b"` 绑成 `@('a,b')` 一个元素，`Set-DnsClientServerAddress` 必失败。入口已加拆分，实测日志从 `8.8.4.4,9.9.9.9` 变成 `8.8.4.4, 9.9.9.9` |
+| 缓存的 DLL 损坏后**永久**退化成 netsh                                            | 杀软隔离、写入截断、CLR 换代                                 | 把 DLL 改成 8 字节垃圾：旧代码每次加载都失败→全程 netsh；新代码打印 WARN 并从 `.cs` 重编回 11264 B，第二次跑无任何告警                                                |
+| `update-cn-list.ps1` 用了 `BigInteger.GetBitLength()`，**PS 5.1 没有这个方法** | 别人的机器只有系统自带 5.1                                  | 5.1 实测抛 `does not contain a method named 'GetBitLength'`。改成自实现 `Get-BitLength`，与 .NET 5+ 原生方法对拍 15 个边界值（含 2^127）全一致          |
+| `unlock` 成功路径的日志写成 `Write-Log "…{0}" -f $x`（括号没包住）                    | `unlock` 且自检通过                                   | **不是「报错」，是静默丢参数**：`Write-Log` 是普通函数，未识别参数进 `$args` 不报错，结果日志里 `{0}` 原样打印、`$Error` 也是空的                                        |
+| MagicDNS 自检用 `$env:COMPUTERNAME` 拼域名                                  | tailnet 节点名被改过（`tailscale set --hostname` 或后台改名） | 本机 `COMPUTERNAME` 恰好等于节点名，**这条在本机不触发**。别人改名后会解析失败并被误判成「MagicDNS 失效」，把 NRPT 规则撤掉。改用 `status --json` 的 `Self.DNSName`          |
+| 驱动把物理网卡标成 `Virtual=TRUE` 时找不到上行                                       | USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层                     | mock 掉物理集合（只给 ifIndex 999）后，旧逻辑空手而归，新逻辑退回关键字过滤选中 Wi-Fi 2 并打 WARN 说明原因                                                        |
+| 风格：API 调用没显式 `[string[]]`                                             | —                                                | `@()` 保证是数组、PowerShell 会自动转，风险为零；统一加上只为一致性                                                                                   |
+
+另外给 `Write-Log` 加了 `[CmdletBinding()]`。这一条不是修 bug，是**把这个 bug 类堵死**：普通函数会把参数名拼错静默塞进 `$args`，加了之后 `Write-Log "x{0}" -f 'y'` 立刻报 `A parameter cannot be found that matches parameter name 'f'`。加完再跑 status /verify/apply /remove/dns-domestic /dns-restore 六条 DryRun，全部无参数错误，说明仓里没有第二处同类写法。
