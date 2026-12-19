@@ -1042,7 +1042,7 @@ function Show-Status {
         if ($bad.Count) {
             foreach ($b in $bad) { Write-Host ("  {0}" -f $b) -ForegroundColor Yellow }
         } else {
-            Write-Host '  无（最近 200 行里没有 WARN/ERROR）' -ForegroundColor Green
+            Write-Host '  无（最近 500 行里没有 WARN/ERROR）' -ForegroundColor Green
         }
     } else {
         Write-Host '  还没有日志文件' -ForegroundColor DarkGray
@@ -1183,6 +1183,8 @@ function Invoke-Verify {
             Write-Host '          先 apply 做分流，再回来看这一行。' -ForegroundColor Yellow
         } elseif ($dom.Ip -eq $overseas.Ip) {
             Write-Host '  判定    ⚠ 路由已写但两个方向出口 IP 相同：exit node 没真正接管默认路由，或它与家宽是同一条出口线路' -ForegroundColor Yellow
+            Write-Host '          也可能是 DNS 把国内查询域名解析到了海外节点，于是这个「国内」请求其实也走了海外。' -ForegroundColor Yellow
+            Write-Host '          查询用的是域名，所以 DNS 也参与决定出口 —— 若是这种情况，先跑 dns-domestic 再看。' -ForegroundColor Yellow
         } else {
             Write-Host '  判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开' -ForegroundColor Green
         }

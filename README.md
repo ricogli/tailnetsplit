@@ -115,7 +115,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
   1.1.1.1           海外    Tailscale (if 47)       100.100.100.100     ← 绿灯
 
 == 2. 实测出口 ==
-  国内       http://ip.3322.net        203.0.113.45    312 ms          ← 家宽的公网 IP
+  国内       https://myip.ipip.net     203.0.113.45    312 ms          ← 家宽的公网 IP
   海外       https://api.ipify.org     198.51.100.7    1040 ms         ← exit node 的公网 IP
 
 == 4. 结论 ==
@@ -326,7 +326,7 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 == 2. 实测出口（真发 HTTP 请求，看公网看到的是谁）==
   方向       查询端点                     出口公网 IP           耗时
-  国内       http://ip.3322.net       —                 
+  国内       https://myip.ipip.net   —                 
       原因：blocked — An attempt was made to access a socket ...
   海外       https://api.ipify.org    198.51.100.7      1040 ms
 
@@ -342,7 +342,9 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 第 1 段回答「内核认为你会走哪」，第 2 段回答「实际上公网看到你是谁」——**这两件事经常不一致**，上面这份真实输出就是典型：路由 4288/4288 全对，但 `killswitch` 让国内流量一个包都出不去。只看路由会得出「一切正常」的错误结论。
 
-测出口的做法是**刻意不绑源地址**：让内核按路由表决定，测出来的才是真实结果。国内方向打国内 IP 上的查询服务（`ip.3322.net`），海外方向打海外服务（`api.ipify.org`），系统代理一律关掉，否则看到的不是真出口。
+测出口的做法是**刻意不绑源地址**：让内核按路由表决定，测出来的才是真实结果。国内方向打国内 IP 上的查询服务（`myip.ipip.net`，备用 `ip.3322.net`），海外方向打海外服务（`api.ipify.org`），系统代理一律关掉，否则看到的不是真出口。
+
+一个边界：查询用的是**域名**，所以 DNS 也参与决定出口。如果没做 `dns-domestic`、Tailscale 仍在接管 DNS，国内查询域名有可能被解析到海外边缘节点，这个「国内」请求实际上也走了 exit node —— 这不算误报，它如实反映了当前的流量路径，只是提醒你该把 DNS 也分流掉。第 4 段在「两个方向 IP 相同」时会把这个可能性一并列出来。
 
 `verify -NoProbe` 跳过第 2 段，只看路由，秒回。
 
