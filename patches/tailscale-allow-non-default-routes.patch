@@ -1,0 +1,27 @@
+diff --git a/wgengine/router/osrouter/router_windows.go b/wgengine/router/osrouter/router_windows.go
+index ef9eb04..cb4fc78 100644
+--- a/wgengine/router/osrouter/router_windows.go
++++ b/wgengine/router/osrouter/router_windows.go
+@@ -22,6 +22,7 @@
+ 	"github.com/tailscale/wireguard-go/tun"
+ 	"golang.org/x/sys/windows"
+ 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
++	"tailscale.com/envknob"
+ 	"tailscale.com/health"
+ 	"tailscale.com/net/dns"
+ 	"tailscale.com/net/netmon"
+@@ -182,7 +183,13 @@ func (ft *firewallTweaker) set(cidrs []string, routes, localRoutes []netip.Prefi
+ 	}
+ 	ft.wantLocal = cidrs
+ 	ft.localRoutes = localRoutes
+-	ft.wantKillswitch = hasDefaultRoute(routes)
++	// When an exit node is in use (default route present) the wireguard-windows
++	// killswitch blocks every packet that would egress a non-Tailscale
++	// interface. That makes destination-based split tunneling impossible: a
++	// more specific route pointing at the physical gateway is silently dropped
++	// with WSAEACCES. TS_ALLOW_NON_DEFAULT_ROUTES=1 keeps the default route but
++	// leaves the killswitch off so such routes can take effect.
++	ft.wantKillswitch = hasDefaultRoute(routes) && !envknob.Bool("TS_ALLOW_NON_DEFAULT_ROUTES")
+ 	if ft.running {
+ 		// The doAsyncSet goroutine will check ft.wantLocal/wantKillswitch
+ 		// before returning.

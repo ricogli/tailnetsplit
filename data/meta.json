@@ -1,0 +1,23 @@
+{
+  "generatedAt": "2026-12-19T20:55:59.9570150+08:00",
+  "families": [
+    {
+      "family": "v4",
+      "source": "https://ispip.clang.cn/all_cn.txt",
+      "rawLines": 4288,
+      "merged": 2977,
+      "cidrs": 4288,
+      "file": "data/cn-v4.txt",
+      "fetchedAt": "2026-12-19T20:55:54.0719101+08:00"
+    },
+    {
+      "family": "v6",
+      "source": "https://ispip.clang.cn/all_cn_ipv6.txt",
+      "rawLines": 1827,
+      "merged": 1335,
+      "cidrs": 1827,
+      "file": "data/cn-v6.txt",
+      "fetchedAt": "2026-12-19T20:55:59.9568053+08:00"
+    }
+  ]
+}
