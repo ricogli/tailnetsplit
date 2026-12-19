@@ -410,7 +410,7 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
   目的地            方向    命中接口                下一跳
   223.5.5.5         国内    Wi-Fi 2 (if 17)         192.0.2.1
   1.1.1.1           海外    Tailscale (if 47)       100.100.100.100
-  100.64.0.11     tailnet Tailscale (if 47)       直连（同 tailnet）
+  100.64.0.11       tailnet Tailscale (if 47)       直连（同 tailnet）
 
 == 2. 实测出口（真发 HTTP 请求，看公网看到的是谁）==
   方向       查询端点                     出口公网 IP           耗时

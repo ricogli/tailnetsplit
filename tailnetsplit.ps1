@@ -1516,12 +1516,23 @@ function Invoke-DnsRestore {
     # 旧版只有 tailscale set 那一行判断了 $DryRun，其余三条照常执行 —— 预演反而改了系统配置。
     if ($DryRun) {
         Write-Log ("[dry-run] 删除 NRPT 规则 {0}" -f $ruleName)
+        $bkDry = $null
         if (Test-Path -LiteralPath $script:DnsBackupFile) {
-            Write-Log '[dry-run] 网卡 DNS 还原为 dns-domestic 之前的备份值'
+            try { $bkDry = Get-Content -LiteralPath $script:DnsBackupFile -Raw -Encoding utf8 | ConvertFrom-Json } catch { }
+        }
+        if ($bkDry) {
+            $addrsDry = @($bkDry.serverAddresses | Where-Object { $_ })
+            if ($addrsDry.Count -gt 0) {
+                Write-Log ('[dry-run] 网卡 DNS 还原为备份值：' + ($addrsDry -join ', '))
+            } else {
+                Write-Log '[dry-run] 网卡 DNS 重置为 DHCP（备份显示原本就是 DHCP）'
+            }
+            $corpDry = if ($null -ne $bkDry.corpDns) { [bool]$bkDry.corpDns } else { $true }
+            Write-Log ("[dry-run] tailscale set --accept-dns={0}" -f $(if ($corpDry) { 'true' } else { 'false' }))
         } else {
             Write-Log '[dry-run] 网卡 DNS 重置为 DHCP（没有备份可依）'
+            Write-Log '[dry-run] tailscale set --accept-dns=true（没有备份可依）'
         }
-        Write-Log '[dry-run] tailscale set --accept-dns=true'
         Write-Log '[dry-run] 清空 DNS 缓存'
         return
     }
