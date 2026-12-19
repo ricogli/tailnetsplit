@@ -353,12 +353,7 @@ function Invoke-Apply {
         throw '总开关处于 off（state\PAUSED），apply 已拒绝。要重新启用请先跑 tailnetsplit.ps1 on。'
     }
 
-    # 写之前先确认这块网卡确实是当前 IPv4 默认路由的持有者，否则写进去就是黑洞
-    $defRoutes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
-                 Where-Object { [int]$_.ifIndex -eq $v4.IfIndex }
-    if (-not $defRoutes) {
-        Write-Log ("注意：{0} 上没查到 IPv4 默认路由。确认它是正确的上行，否则用 -UplinkAlias 指定。" -f $v4.Alias) 'WARN'
-    }
+    # 写之前先确认这块网卡确实是当前 IPv4 默认路由的持有者，否则写进去就是黑洞（下面复用已读到的整表，不额外查）
     if (-not (Test-Connection -ComputerName $v4.NextHop -Count 1 -Quiet -ErrorAction SilentlyContinue)) {
         Write-Log ("注意：ping 不通网关 {0}（ICMP 可能被禁）。若写完后国内全黑，先跑 off。" -f $v4.NextHop) 'WARN'
     }
@@ -373,6 +368,10 @@ function Invoke-Apply {
         if ($DryRun -and -not $Force) {
             Write-Log ('预演：检测到 killswitch 拦截（{0}），正式执行前需先 unlock 或打补丁。' -f $bypass.State) 'WARN'
         } elseif (-not $Force) {
+            if ($Quiet) {
+                # watch 每轮都会走到这里，只留一行，别把日志刷爆
+                throw ("killswitch 仍拦截非隧道出站（{0}）：需打补丁或先 unlock" -f $bypass.State)
+            }
             Write-Log '检测到 Tailscale 的 exit-node killswitch 正在拦截非隧道出站。' 'ERROR'
             Write-Log ("  真实出站自检：{0}（{1}）" -f $bypass.State, $bypass.Detail) 'ERROR'
             Write-Log '  处理方式二选一：' 'ERROR'
@@ -387,6 +386,10 @@ function Invoke-Apply {
 
     $plan = @{ IPv4 = @(); IPv6 = @() }
     $table4 = Get-RouteTable IPv4
+    $def4 = $table4['0.0.0.0/0']
+    if (-not $def4 -or [int]$def4.ifIndex -ne [int]$v4.IfIndex) {
+        Write-Log ("注意：{0} 不是当前 IPv4 默认路由的持有者。确认它是正确的上行，否则用 -UplinkAlias 指定。" -f $v4.Alias) 'WARN'
+    }
     foreach ($p in (Get-CnPrefixes IPv4)) {
         $cur = $table4[$p]
         if ($cur -and [int]$cur.ifIndex -eq $v4.IfIndex -and (Format-NextHop $cur.NextHop) -eq (Format-NextHop $v4.NextHop)) { continue }
@@ -433,26 +436,28 @@ function Invoke-Apply {
     Invoke-NetshRoutes -Commands $cmds.ToArray()
     $sw.Stop()
 
-    # 抽样复检（整表复查在 6k 条路由下很慢，抽查足够判断成败）
-    $sample4 = @($plan.IPv4 | Get-Random -Count ([Math]::Min(25, $plan.IPv4.Count)))
-    $ok4 = 0
-    foreach ($p in $sample4) {
-        $r = Find-NetRoute -RemoteIPAddress (Get-SampleAddress $p) -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($r -and [int]$r.InterfaceIndex -eq $v4.IfIndex) { $ok4++ }
+    # 复检：实测 6k 条路由时单次 Find-NetRoute 要 540ms，抽 35 条已接近整表读取的耗时（9s），
+    # 所以改成「读一次整表 + 全量核对」——耗时相当，但覆盖面从 35 条变成 4288 条。
+    $ok4 = 0; $ok6 = 0
+    if ($plan.IPv4.Count -gt 0) {
+        $chk4 = Get-RouteTable IPv4
+        $ok4 = @($plan.IPv4 | Where-Object {
+            $r = $chk4[$_]
+            $r -and ([int]$r.ifIndex -eq [int]$v4.IfIndex) -and ((Format-NextHop $r.NextHop) -eq (Format-NextHop $v4.NextHop))
+        }).Count
     }
-    $sample6 = @()
-    $ok6 = 0
     if ($v6 -and $plan.IPv6.Count -gt 0) {
-        $sample6 = @($plan.IPv6 | Get-Random -Count ([Math]::Min(10, $plan.IPv6.Count)))
-        foreach ($p in $sample6) {
-            $r = Find-NetRoute -RemoteIPAddress (Get-SampleAddress $p) -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($r -and [int]$r.InterfaceIndex -eq $v6.IfIndex) { $ok6++ }
-        }
+        $chk6 = Get-RouteTable IPv6
+        $ok6 = @($plan.IPv6 | Where-Object {
+            $r = $chk6[$_]
+            $r -and ([int]$r.ifIndex -eq [int]$v6.IfIndex) -and ((Format-NextHop $r.NextHop) -eq (Format-NextHop $v6.NextHop))
+        }).Count
     }
-    Write-Log ("写入完成：IPv4 计划 {0} 条（抽样 {1}/{2} 命中 {3}），IPv6 计划 {4} 条（抽样 {5}/{6} 命中 {7}），耗时 {8:N1}s" -f `
-        $plan.IPv4.Count, $ok4, $sample4.Count, $v4.Alias,
-        $plan.IPv6.Count, $ok6, $sample6.Count, $(if ($v6) { $v6.Alias } else { '-' }),
-        $sw.Elapsed.TotalSeconds)
+    $bad = ($plan.IPv4.Count - $ok4) + ($plan.IPv6.Count - $ok6)
+    $level = if ($bad -eq 0) { 'INFO' } else { 'WARN' }
+    Write-Log ("写入完成：IPv4 {0}/{1} 条已生效，IPv6 {2}/{3} 条已生效（全量核对，失败 {4} 条），netsh 耗时 {5:N1}s" -f `
+        $ok4, $plan.IPv4.Count, $ok6, $plan.IPv6.Count, $bad, $sw.Elapsed.TotalSeconds) $level
+    if ($bad -gt 0) { Write-Log '  有路由没写进去：多半是网关不可达或权限不足。可重跑 apply（幂等，只补差量）。' 'WARN' }
 
     [pscustomobject]@{
         appliedAt  = (Get-Date).ToString('o')
@@ -507,11 +512,12 @@ function Invoke-Remove {
     $n4 = 0; $n6 = 0
     if ($cands4.Count -gt 0) {
         $table = Get-RouteTable IPv4
-        $keys  = @{}
-        foreach ($c in $cands4) { $keys['{0}|{1}' -f [int]$c.IfIndex, (Format-NextHop $c.NextHop)] = 1 }
+        # 用平行数组做匹配，别在方法参数里拼 -f 字符串（逗号会被当成方法实参分隔符）
+        $idx = @($cands4 | ForEach-Object { [int]$_.IfIndex })
+        $hop = @($cands4 | ForEach-Object { Format-NextHop $_.NextHop })
         $hit = @(Get-CnPrefixes IPv4 | Where-Object {
             $r = $table[$_]
-            $r -and $keys.ContainsKey('{0}|{1}' -f [int]$r.ifIndex, (Format-NextHop $r.NextHop))
+            $r -and ($idx -contains [int]$r.ifIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
         })
         if ($hit.Count -gt 0) {
             $cmds.Add('interface ipv4')
@@ -524,11 +530,11 @@ function Invoke-Remove {
     }
     if ($cands6.Count -gt 0) {
         $table = Get-RouteTable IPv6
-        $keys  = @{}
-        foreach ($c in $cands6) { $keys['{0}|{1}' -f [int]$c.IfIndex, (Format-NextHop $c.NextHop)] = 1 }
+        $idx = @($cands6 | ForEach-Object { [int]$_.IfIndex })
+        $hop = @($cands6 | ForEach-Object { Format-NextHop $_.NextHop })
         $hit = @(Get-CnPrefixes IPv6 | Where-Object {
             $r = $table[$_]
-            $r -and $keys.ContainsKey('{0}|{1}' -f [int]$r.ifIndex, (Format-NextHop $r.NextHop))
+            $r -and ($idx -contains [int]$r.ifIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
         })
         if ($hit.Count -gt 0) {
             $cmds.Add('interface ipv6')
@@ -750,6 +756,8 @@ function Invoke-Watch {
     $pausedLogged = $false
     $noUplinkLogged = $false
     $lastKillAttempt = [datetime]::MinValue
+    $fails = 0
+    $sleep = $IntervalSeconds
     while ($true) {
         try {
             if (Test-Paused) {
@@ -783,10 +791,17 @@ function Invoke-Watch {
                     Invoke-Unlock
                 }
             }
+            # 成功一轮：清退避
+            if ($fails -gt 0) { Write-Log ("watch 恢复正常（此前连续失败 {0} 次）" -f $fails); $fails = 0 }
+            $sleep = $IntervalSeconds
         } catch {
-            Write-Log ("watch 循环异常：{0}" -f $_.Exception.Message) 'ERROR'
+            $fails++
+            # 指数退避：失败一次 2 倍，最多 5 分钟。实测每次重算要读整表（6k 条时约 9s），
+            # 不设上限就会每 10 秒烧掉 1s CPU 并把日志刷爆。
+            $sleep = [int][Math]::Min($IntervalSeconds * [Math]::Pow(2, [Math]::Min($fails, 5)), 300)
+            Write-Log ("watch 循环异常（连续第 {0} 次，{1}s 后重试）：{2}" -f $fails, $sleep, $_.Exception.Message) 'ERROR'
         }
-        Start-Sleep -Seconds $IntervalSeconds
+        Start-Sleep -Seconds $sleep
     }
 }
 
