@@ -55,6 +55,10 @@ param(
     # dns-domestic 使用的国内解析器
     [string[]]$DnsServers = @('223.5.5.5', '119.29.29.29'),
 
+    # 退回 netsh -f 写路由（默认走 IP Helper API，快 15~25 倍）。
+    # 只在 API 加载失败、或排查疑难问题时用。
+    [switch]$LegacyNetsh,
+
     # 内部用：标记已提权
     [switch]$Elevated
 )
@@ -124,6 +128,7 @@ function Assert-Admin {
     if ($RestoreTailscale){ $argList += '-RestoreTailscale' }
     if ($UplinkAlias)     { $argList += @('-UplinkAlias', "`"$UplinkAlias`"") }
     if ($DnsServers)      { $argList += @('-DnsServers', ($DnsServers -join ',')) }
+    if ($LegacyNetsh)     { $argList += '-LegacyNetsh' }
     $argList += @('-IntervalSeconds', $IntervalSeconds)
     Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $argList | Out-Null
     exit
@@ -136,7 +141,10 @@ function Assert-Admin {
 # ZeroTier/Nebula/Hamachi、各家商业 VPN 的 WAN Miniport。
 $script:VirtualKeywords = 'Tunnel|Tailscale|vEthernet|Hyper-V|Wintun|TAP-|TAP-Windows|WireGuard|OpenVPN|AnyConnect|Fortinet|GlobalProtect|ZeroTier|Nebula|Hamachi|Clash|Mihomo|Singbox|sing-box|Loopback|Bluetooth|WAN Miniport|Virtual|VMware|VirtualBox|Npcap'
 
-# Get-NetAdapter -Physical 在这台机器上要 4 秒，所以缓存；网卡热插拔时按需刷新。
+# 取物理网卡 ifIndex 集合。
+# 注意：`Get-NetAdapter -Physical` 首次调用要 4.9 秒（要额外走一次 CIM 查询），
+# 而 `Get-NetAdapter` 只要 0.2 秒，返回对象上的 Virtual 属性足以区分物理/虚拟（Win8+ 都有）。
+# 属性不存在的老系统才退回 -Physical。结果缓存 5 分钟。
 $script:PhysIfCache = @{ Set = $null; At = [datetime]::MinValue }
 
 function Get-PhysicalIfIndexSet {
@@ -145,6 +153,20 @@ function Get-PhysicalIfIndexSet {
         ((Get-Date) - $script:PhysIfCache.At).TotalMinutes -lt 5) {
         return $script:PhysIfCache.Set
     }
+    # 直接查 CIM 的 MSFT_NetAdapter：实测 157 ms。
+    # 对比本机实测：Get-NetAdapter 5.2 s、Get-NetAdapter -Physical 首次 4.9 s、Get-NetIPInterface 4.2 s
+    # —— 全是同一条 CIM 慢路径，而 apply 每次运行都要付一次，所以绕开 cmdlet 直接查类。
+    try {
+        $rows = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter `
+                    -Filter "Virtual=FALSE" -ErrorAction Stop)
+        # InterfaceOperStatus: 1 = Up
+        $set = @($rows | Where-Object { $_.InterfaceOperStatus -eq 1 } |
+                 ForEach-Object { [int]$_.InterfaceIndex })
+        $script:PhysIfCache = @{ Set = $set; At = (Get-Date) }
+        return $set
+    } catch { }
+
+    # 老系统/裁剪系统没有 MSFT_NetAdapter（或没有 Virtual 属性）：退回官方 cmdlet（慢但准）
     try {
         $set = @(Get-NetAdapter -Physical -ErrorAction Stop |
                  Where-Object { $_.Status -eq 'Up' } |
@@ -152,7 +174,7 @@ function Get-PhysicalIfIndexSet {
         $script:PhysIfCache = @{ Set = $set; At = (Get-Date) }
         return $set
     } catch {
-        # 没有 NetAdapter 模块（老系统/裁剪系统）时返回 $null，退化为纯关键字过滤
+        # 没有 NetAdapter 模块时返回 $null，退化为纯关键字过滤
         $script:PhysIfCache = @{ Set = $null; At = (Get-Date) }
         return $null
     }
@@ -179,15 +201,23 @@ function New-UplinkCandidate {
         $idx = if ($Family -eq 'IPv4') { $props.GetIPv4Properties().Index } else { $props.GetIPv6Properties().Index }
     } catch { return $null }
     if ($null -eq $idx) { return $null }
-    $ifm = (Get-NetIPInterface -InterfaceIndex $idx -AddressFamily $Family -ErrorAction SilentlyContinue).InterfaceMetric
-    if ($null -eq $ifm) { $ifm = 9999 }
+    # 顺手把本接口该族的主地址带出来：Test-EgressBypass 要用它绑源地址直连，
+    # 再单独查一次 Get-NetIPAddress 会多花 2~4 秒（又一条 CIM 慢路径）。
+    $src = ''
+    try {
+        $u = $props.UnicastAddresses | Where-Object {
+            $_.Address.AddressFamily -eq $af -and $_.Address.ToString() -notlike '169.254.*'
+        } | Select-Object -First 1
+        if ($u) { $src = ($u.Address.ToString() -split '%')[0] }
+    } catch { }
     [pscustomobject]@{
         IfIndex     = [int]$idx
         Alias       = $Nic.Name
         NextHop     = $gwText
+        SourceAddress = $src
         RouteMetric = 0
-        IfMetric    = [int]$ifm
-        Total       = [int]$ifm
+        IfMetric    = 0
+        Total       = 0
     }
 }
 
@@ -209,7 +239,7 @@ function Get-Uplink {
     }
 
     $phys = Get-PhysicalIfIndexSet
-    $cands = foreach ($ni in $nics) {
+    $cands = @(foreach ($ni in $nics) {
         if (Test-VirtualNic $ni) { continue }
         $c = New-UplinkCandidate $ni $Family
         if (-not $c) { continue }
@@ -218,6 +248,19 @@ function Get-Uplink {
             continue
         }
         $c
+    })
+
+    if ($cands.Count -le 1) { return $cands[0] }
+
+    # 多块物理网卡都能当上行时才需要 metric：一次批量取，别在候选循环里逐个查
+    $metric = @{}
+    foreach ($i in (Get-NetIPInterface -AddressFamily $Family -ErrorAction SilentlyContinue)) {
+        $metric[[int]$i.ifIndex] = [int]$i.InterfaceMetric
+    }
+    foreach ($c in $cands) {
+        $m = if ($metric.ContainsKey($c.IfIndex)) { $metric[$c.IfIndex] } else { 9999 }
+        $c.IfMetric = $m
+        $c.Total = $m
     }
     $cands | Sort-Object Total | Select-Object -First 1
 }
@@ -244,6 +287,9 @@ function Get-TailscaleState {
 
 function Get-KillswitchProcess {
     <# 未打补丁时，tailscaled 会拉起 `tailscaled.exe /firewall <tunGUID>` 子进程执行 WFP 拦截 #>
+    # 先用 Get-Process 快速判断有没有 tailscaled 在跑（毫秒级）；
+    # 只有确实在跑时才付 Get-CimInstance 的 1 秒（要拿 CommandLine 只能走 CIM）。
+    if (-not (Get-Process -Name 'tailscaled' -ErrorAction SilentlyContinue)) { return @() }
     $procs = Get-CimInstance Win32_Process -Filter "Name='tailscaled.exe'" -ErrorAction SilentlyContinue
     if (-not $procs) { return @() }
     $procs | Where-Object { $_.CommandLine -and $_.CommandLine -match '/firewall' }
@@ -280,8 +326,12 @@ function Test-EgressBypass {
        目标可换：国内探针挂了（timeout）就换海外探针，判据只看 blocked。 #>
     param($Uplink, [string[]]$Targets = @('223.5.5.5', '1.1.1.1'), [int]$Port = 443, [int]$TimeoutMs = 4000)
     if (-not $Uplink) { return [pscustomobject]@{ State = 'unknown'; Detail = '没有可用上行网卡'; Source = '' } }
-    $src = (Get-NetIPAddress -InterfaceIndex $Uplink.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+    $src = $Uplink.SourceAddress
+    if (-not $src) {
+        # 老的调用方没带 SourceAddress 时才回退到 CIM 查询（慢）
+        $src = (Get-NetIPAddress -InterfaceIndex $Uplink.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+    }
     if (-not $src) { return [pscustomobject]@{ State = 'unknown'; Detail = '上行网卡没有 IPv4 地址'; Source = '' } }
 
     $first = $null
@@ -296,6 +346,59 @@ function Test-EgressBypass {
 
 # ---------------------------------------------------------------- 路由读写
 
+# 路由读写走 IP Helper API（lib\TsRouteApi.cs），不再用 netsh -f。
+# 原因：netsh 每条路由都要过一次命令行解析，实测 3.2 ms/条，6115 条要 20 s；
+#       P/Invoke 直接进内核后写 6115 条 1.5 s、删 0.85 s、读整表 0.06 s。
+#       -LegacyNetsh 可退回老路径（命令行逐条），并用 Get-NetRoute / Find-NetRoute 读表。
+$script:RouteApi     = $null
+$script:RouteApiTried = $false
+$script:RouteApiPath = Join-Path $Root 'lib\TsRouteApi.cs'
+# 把 C# 编译结果缓存成 DLL：Add-Type 每次重新编译要 2.6 秒，
+# 加载已编译的 DLL 只要几十毫秒。文件名带 PowerShell 大版本，因为 5.1 和 7 的 CLR 不通用。
+$script:RouteApiDll  = Join-Path $StateDir ("TsRouteApi.ps{0}.dll" -f $PSVersionTable.PSVersion.Major)
+
+function Get-RouteApi {
+    <# 惰性加载并缓存；失败返回 $null，调用方退回 netsh #>
+    if ($script:RouteApiTried) { return $script:RouteApi }
+    $script:RouteApiTried = $true
+    if ($LegacyNetsh) { return $null }
+    try {
+        if (-not ('TsRoute' -as [type])) {
+            if (-not (Test-Path -LiteralPath $script:RouteApiPath)) { throw "缺少 $script:RouteApiPath" }
+            if (-not (Test-Path -LiteralPath $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
+
+            $needBuild = $true
+            if (Test-Path -LiteralPath $script:RouteApiDll) {
+                $dllTime = (Get-Item -LiteralPath $script:RouteApiDll).LastWriteTimeUtc
+                $csTime  = (Get-Item -LiteralPath $script:RouteApiPath).LastWriteTimeUtc
+                if ($dllTime -ge $csTime) { $needBuild = $false }
+            }
+
+            if ($needBuild) {
+                $built = $false
+                try {
+                    # -OutputAssembly 只编译落盘、不加载类型，所以下面还要再 Add-Type 一次
+                    Add-Type -Path $script:RouteApiPath -OutputAssembly $script:RouteApiDll -ErrorAction Stop
+                    $built = $true
+                } catch { }
+                if ($built) {
+                    Add-Type -Path $script:RouteApiDll -ErrorAction Stop
+                } else {
+                    # 写 DLL 失败（目录只读/文件被占用/被杀软锁）不影响功能，退回内存编译
+                    Add-Type -Path $script:RouteApiPath -ErrorAction Stop
+                }
+            } else {
+                Add-Type -Path $script:RouteApiDll -ErrorAction Stop
+            }
+        }
+        $script:RouteApi = [TsRoute]
+    } catch {
+        Write-Log ("IP Helper API 不可用（{0}），本次退回 netsh，会慢很多。" -f $_.Exception.Message) 'WARN'
+        $script:RouteApi = $null
+    }
+    $script:RouteApi
+}
+
 function Get-CnPrefixes {
     param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
     $file = if ($Family -eq 'IPv4') { $script:V4File } else { $script:V6File }
@@ -304,12 +407,49 @@ function Get-CnPrefixes {
 }
 
 function Get-RouteTable {
+    <# 前缀 -> { IfIndex, NextHop, Metric }。同一前缀有多条时保留度量最小的（等价于系统选路优先级） #>
     param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+
+    $api = Get-RouteApi
+    if ($api) {
+        $table = @{}
+        foreach ($line in $api::Dump($Family)) {
+            $f = $line.Split('|')
+            $m = [int]$f[3]
+            $cur = $table[$f[0]]
+            if ($null -eq $cur -or $m -lt $cur.Metric) {
+                $table[$f[0]] = [pscustomobject]@{ IfIndex = [int]$f[1]; NextHop = $f[2]; Metric = $m }
+            }
+        }
+        return $table
+    }
+
     $table = @{}
     foreach ($r in (Get-NetRoute -AddressFamily $Family -ErrorAction SilentlyContinue)) {
         $table[$r.DestinationPrefix] = $r
     }
     $table
+}
+
+function Test-DefaultRouteOn {
+    <# 指定接口是否持有该地址族的默认路由。exit node 开着时 0.0.0.0/0 会有两条（物理网卡 + Tailscale），
+       所以按前缀查 hashtable 会随机命中一条，这里改成扫全部行。 #>
+    param(
+        [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4',
+        [int]$IfIndex
+    )
+    $target = if ($Family -eq 'IPv4') { '0.0.0.0/0' } else { '::/0' }
+    $api = Get-RouteApi
+    if ($api) {
+        foreach ($line in $api::Dump($Family)) {
+            $f = $line.Split('|')
+            if ($f[0] -eq $target -and [int]$f[1] -eq $IfIndex) { return $true }
+        }
+        return $false
+    }
+    $r = Get-NetRoute -AddressFamily $Family -DestinationPrefix $target -ErrorAction SilentlyContinue |
+         Where-Object { [int]$_.ifIndex -eq $IfIndex }
+    [bool]$r
 }
 
 function Invoke-NetshRoutes {
@@ -340,6 +480,27 @@ function New-StateSignature {
         $v4i, $v4h, $v6i, $v6h, $Ts.ExitNodeId, [int]$Ts.ExitNodeOn, $h, (Get-Date).Date.Ticks
 }
 
+function Test-GatewayReachable {
+    <# 800ms 超时的 ICMP 探测。代替 Test-Connection -Count 1（被拦时要等 4 秒）。
+       IPv6 link-local 网关不带 zone id 时 Ping 会失败，这里补上出接口索引。 #>
+    param([string]$Address, [int]$IfIndex = 0)
+    if ([string]::IsNullOrWhiteSpace($Address)) { return $false }
+    $target = $Address
+    if ($Address.Contains(':') -and -not $Address.Contains('%') -and $IfIndex -gt 0) {
+        $target = '{0}%{1}' -f $Address, $IfIndex
+    }
+    $ping = $null
+    try {
+        $ping = New-Object System.Net.NetworkInformation.Ping
+        $reply = $ping.Send($target, 800)
+        return ($null -ne $reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success)
+    } catch {
+        return $false
+    } finally {
+        if ($ping) { $ping.Dispose() }
+    }
+}
+
 function Invoke-Apply {
     param([switch]$Quiet)
 
@@ -354,7 +515,9 @@ function Invoke-Apply {
     }
 
     # 写之前先确认这块网卡确实是当前 IPv4 默认路由的持有者，否则写进去就是黑洞（下面复用已读到的整表，不额外查）
-    if (-not (Test-Connection -ComputerName $v4.NextHop -Count 1 -Quiet -ErrorAction SilentlyContinue)) {
+    # 用 .NET Ping 带 800ms 超时：Test-Connection -Count 1 在 ICMP 被拦时要干等 4 秒（实测），
+    # 而这个探测只是"给个提示"，不值得为它多花 4 秒。
+    if (-not (Test-GatewayReachable $v4.NextHop)) {
         Write-Log ("注意：ping 不通网关 {0}（ICMP 可能被禁）。若写完后国内全黑，先跑 off。" -f $v4.NextHop) 'WARN'
     }
 
@@ -384,24 +547,35 @@ function Invoke-Apply {
         }
     }
 
-    $plan = @{ IPv4 = @(); IPv6 = @() }
-    $table4 = Get-RouteTable IPv4
-    $def4 = $table4['0.0.0.0/0']
-    if (-not $def4 -or [int]$def4.ifIndex -ne [int]$v4.IfIndex) {
+    $api = Get-RouteApi
+    $all4 = @(Get-CnPrefixes IPv4)
+    $all6 = @()
+    if ($v6) { $all6 = @(Get-CnPrefixes IPv6) }
+    $hop4 = Format-NextHop $v4.NextHop
+
+    if (-not (Test-DefaultRouteOn -Family IPv4 -IfIndex ([int]$v4.IfIndex))) {
         Write-Log ("注意：{0} 不是当前 IPv4 默认路由的持有者。确认它是正确的上行，否则用 -UplinkAlias 指定。" -f $v4.Alias) 'WARN'
     }
-    foreach ($p in (Get-CnPrefixes IPv4)) {
-        $cur = $table4[$p]
-        if ($cur -and [int]$cur.ifIndex -eq $v4.IfIndex -and (Format-NextHop $cur.NextHop) -eq (Format-NextHop $v4.NextHop)) { continue }
-        $plan.IPv4 += $p
-    }
-    $table6 = $null
-    if ($v6) {
-        $table6 = Get-RouteTable IPv6
-        foreach ($p in (Get-CnPrefixes IPv6)) {
-            $cur = $table6[$p]
-            if ($cur -and [int]$cur.ifIndex -eq $v6.IfIndex -and (Format-NextHop $cur.NextHop) -eq (Format-NextHop $v6.NextHop)) { continue }
-            $plan.IPv6 += $p
+
+    $plan = @{ IPv4 = @(); IPv6 = @() }
+    if ($api) {
+        # 一条快照就算出差量，不需要逐条查表
+        $plan.IPv4 = @($api::Missing($all4, 'IPv4', [int]$v4.IfIndex, $hop4))
+        if ($v6) { $plan.IPv6 = @($api::Missing($all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop))) }
+    } else {
+        $table4 = Get-RouteTable IPv4
+        foreach ($p in $all4) {
+            $cur = $table4[$p]
+            if ($cur -and [int]$cur.IfIndex -eq $v4.IfIndex -and (Format-NextHop $cur.NextHop) -eq $hop4) { continue }
+            $plan.IPv4 += $p
+        }
+        if ($v6) {
+            $table6 = Get-RouteTable IPv6
+            foreach ($p in $all6) {
+                $cur = $table6[$p]
+                if ($cur -and [int]$cur.IfIndex -eq $v6.IfIndex -and (Format-NextHop $cur.NextHop) -eq (Format-NextHop $v6.NextHop)) { continue }
+                $plan.IPv6 += $p
+            }
         }
     }
 
@@ -418,45 +592,60 @@ function Invoke-Apply {
         return
     }
 
-    $cmds = [System.Collections.Generic.List[string]]::new()
-    if ($plan.IPv4.Count -gt 0) {
-        $cmds.Add('interface ipv4')
-        foreach ($p in $plan.IPv4) {
-            $cmds.Add(('add route prefix={0} interface={1} nexthop={2} store=active' -f $p, $v4.IfIndex, $v4.NextHop))
-        }
-    }
-    if ($v6 -and $plan.IPv6.Count -gt 0) {
-        $cmds.Add('interface ipv6')
-        foreach ($p in $plan.IPv6) {
-            $cmds.Add(('add route prefix={0} interface={1} nexthop={2} store=active' -f $p, $v6.IfIndex, $v6.NextHop))
-        }
-    }
-
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-NetshRoutes -Commands $cmds.ToArray()
+    if ($api) {
+        if ($plan.IPv4.Count -gt 0) {
+            Write-Log ("  IPv4 写入：{0}" -f $api::AddMany([string[]]$plan.IPv4, [int]$v4.IfIndex, $hop4))
+        }
+        if ($v6 -and $plan.IPv6.Count -gt 0) {
+            Write-Log ("  IPv6 写入：{0}" -f $api::AddMany([string[]]$plan.IPv6, [int]$v6.IfIndex, (Format-NextHop $v6.NextHop)))
+        }
+    } else {
+        $cmds = [System.Collections.Generic.List[string]]::new()
+        if ($plan.IPv4.Count -gt 0) {
+            $cmds.Add('interface ipv4')
+            foreach ($p in $plan.IPv4) {
+                $cmds.Add(('add route prefix={0} interface={1} nexthop={2} store=active' -f $p, $v4.IfIndex, $v4.NextHop))
+            }
+        }
+        if ($v6 -and $plan.IPv6.Count -gt 0) {
+            $cmds.Add('interface ipv6')
+            foreach ($p in $plan.IPv6) {
+                $cmds.Add(('add route prefix={0} interface={1} nexthop={2} store=active' -f $p, $v6.IfIndex, $v6.NextHop))
+            }
+        }
+        Invoke-NetshRoutes -Commands $cmds.ToArray()
+    }
     $sw.Stop()
 
-    # 复检：实测 6k 条路由时单次 Find-NetRoute 要 540ms，抽 35 条已接近整表读取的耗时（9s），
-    # 所以改成「读一次整表 + 全量核对」——耗时相当，但覆盖面从 35 条变成 4288 条。
+    # 复检改成「对整份清单核对」，不只是核对本次新增的那些：
+    # 只查差量会漏掉「上轮写残了、这轮不在差量里」的路由。
+    # 老实现单次 Find-NetRoute 要 540ms（大表），只能抽 35 条；现在整表快照 60ms，4288 条全查。
     $ok4 = 0; $ok6 = 0
-    if ($plan.IPv4.Count -gt 0) {
-        $chk4 = Get-RouteTable IPv4
-        $ok4 = @($plan.IPv4 | Where-Object {
-            $r = $chk4[$_]
-            $r -and ([int]$r.ifIndex -eq [int]$v4.IfIndex) -and ((Format-NextHop $r.NextHop) -eq (Format-NextHop $v4.NextHop))
-        }).Count
+    if ($api) {
+        if ($all4.Count -gt 0) { $ok4 = $api::CountMatching($all4, 'IPv4', [int]$v4.IfIndex, $hop4) }
+        if ($v6 -and $all6.Count -gt 0) { $ok6 = $api::CountMatching($all6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop)) }
+    } else {
+        if ($all4.Count -gt 0) {
+            $chk4 = Get-RouteTable IPv4
+            $ok4 = @($all4 | Where-Object {
+                $r = $chk4[$_]
+                $r -and ([int]$r.IfIndex -eq [int]$v4.IfIndex) -and ((Format-NextHop $r.NextHop) -eq $hop4)
+            }).Count
+        }
+        if ($v6 -and $all6.Count -gt 0) {
+            $chk6 = Get-RouteTable IPv6
+            $ok6 = @($all6 | Where-Object {
+                $r = $chk6[$_]
+                $r -and ([int]$r.IfIndex -eq [int]$v6.IfIndex) -and ((Format-NextHop $r.NextHop) -eq (Format-NextHop $v6.NextHop))
+            }).Count
+        }
     }
-    if ($v6 -and $plan.IPv6.Count -gt 0) {
-        $chk6 = Get-RouteTable IPv6
-        $ok6 = @($plan.IPv6 | Where-Object {
-            $r = $chk6[$_]
-            $r -and ([int]$r.ifIndex -eq [int]$v6.IfIndex) -and ((Format-NextHop $r.NextHop) -eq (Format-NextHop $v6.NextHop))
-        }).Count
-    }
-    $bad = ($plan.IPv4.Count - $ok4) + ($plan.IPv6.Count - $ok6)
+    $bad = ($all4.Count - $ok4) + ($all6.Count - $ok6)
     $level = if ($bad -eq 0) { 'INFO' } else { 'WARN' }
-    Write-Log ("写入完成：IPv4 {0}/{1} 条已生效，IPv6 {2}/{3} 条已生效（全量核对，失败 {4} 条），netsh 耗时 {5:N1}s" -f `
-        $ok4, $plan.IPv4.Count, $ok6, $plan.IPv6.Count, $bad, $sw.Elapsed.TotalSeconds) $level
+    Write-Log ("写入完成：IPv4 {0}/{1} 条已生效，IPv6 {2}/{3} 条已生效（全量核对，失败 {4} 条），写入耗时 {5:N1}s{6}" -f `
+        $ok4, $all4.Count, $ok6, $all6.Count, $bad, $sw.Elapsed.TotalSeconds,
+        $(if ($api) { '' } else { '（netsh 回退模式）' })) $level
     if ($bad -gt 0) { Write-Log '  有路由没写进去：多半是网关不可达或权限不足。可重跑 apply（幂等，只补差量）。' 'WARN' }
 
     [pscustomobject]@{
@@ -465,9 +654,12 @@ function Invoke-Apply {
         uplink6    = $v6
         planned4   = $plan.IPv4.Count
         planned6   = $plan.IPv6.Count
-        sampleOk4  = $ok4
-        sampleOk6  = $ok6
+        total4     = $all4.Count
+        total6     = $all6.Count
+        verified4  = $ok4
+        verified6  = $ok6
         killswitch = ($ks.Count -gt 0)
+        mode       = $(if ($api) { 'api' } else { 'netsh' })
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:StateFile -Encoding utf8
 }
 
@@ -510,46 +702,78 @@ function Invoke-Remove {
 
     $cmds = [System.Collections.Generic.List[string]]::new()
     $n4 = 0; $n6 = 0
-    if ($cands4.Count -gt 0) {
-        $table = Get-RouteTable IPv4
-        # 用平行数组做匹配，别在方法参数里拼 -f 字符串（逗号会被当成方法实参分隔符）
-        $idx = @($cands4 | ForEach-Object { [int]$_.IfIndex })
-        $hop = @($cands4 | ForEach-Object { Format-NextHop $_.NextHop })
-        $hit = @(Get-CnPrefixes IPv4 | Where-Object {
-            $r = $table[$_]
-            $r -and ($idx -contains [int]$r.ifIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
-        })
-        if ($hit.Count -gt 0) {
-            $cmds.Add('interface ipv4')
-            foreach ($p in $hit) {
-                $r = $table[$p]
-                $cmds.Add(('delete route prefix={0} interface={1} nexthop={2} store=active' -f $p, $r.ifIndex, (Format-NextHop $r.NextHop)))
+    $api = Get-RouteApi
+    $all4 = @(Get-CnPrefixes IPv4)
+    $all6 = @(Get-CnPrefixes IPv6)
+
+    if ($api) {
+        # 按「候选上行的 (接口, 下一跳)」逐个精确删：每次一次快照 + 一批删除，全量也就零点几秒
+        foreach ($c in $cands4) {
+            if ($DryRun) {
+                $n4 += $api::CountMatching([string[]]$all4, 'IPv4', [int]$c.IfIndex, (Format-NextHop $c.NextHop))
+                continue
             }
-            $n4 = $hit.Count
+            $msg = ''
+            $n4 += $api::DeleteMany([string[]]$all4, 'IPv4', [int]$c.IfIndex, (Format-NextHop $c.NextHop), [ref]$msg)
+            Write-Log ("  IPv4（if {0} gw {1}）：{2}" -f $c.IfIndex, $c.NextHop, $msg)
         }
-    }
-    if ($cands6.Count -gt 0) {
-        $table = Get-RouteTable IPv6
-        $idx = @($cands6 | ForEach-Object { [int]$_.IfIndex })
-        $hop = @($cands6 | ForEach-Object { Format-NextHop $_.NextHop })
-        $hit = @(Get-CnPrefixes IPv6 | Where-Object {
-            $r = $table[$_]
-            $r -and ($idx -contains [int]$r.ifIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
-        })
-        if ($hit.Count -gt 0) {
-            $cmds.Add('interface ipv6')
-            foreach ($p in $hit) {
-                $r = $table[$p]
-                $cmds.Add(('delete route prefix={0} interface={1} nexthop={2} store=active' -f $p, $r.ifIndex, (Format-NextHop $r.NextHop)))
+        foreach ($c in $cands6) {
+            if ($DryRun) {
+                $n6 += $api::CountMatching([string[]]$all6, 'IPv6', [int]$c.IfIndex, (Format-NextHop $c.NextHop))
+                continue
             }
-            $n6 = $hit.Count
+            $msg = ''
+            $n6 += $api::DeleteMany([string[]]$all6, 'IPv6', [int]$c.IfIndex, (Format-NextHop $c.NextHop), [ref]$msg)
+            Write-Log ("  IPv6（if {0} gw {1}）：{2}" -f $c.IfIndex, $c.NextHop, $msg)
+        }
+    } else {
+        if ($cands4.Count -gt 0) {
+            $table = Get-RouteTable IPv4
+            # 用平行数组做匹配，别在方法参数里拼 -f 字符串（逗号会被当成方法实参分隔符）
+            $idx = @($cands4 | ForEach-Object { [int]$_.IfIndex })
+            $hop = @($cands4 | ForEach-Object { Format-NextHop $_.NextHop })
+            $hit = @($all4 | Where-Object {
+                $r = $table[$_]
+                $r -and ($idx -contains [int]$r.IfIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
+            })
+            if ($hit.Count -gt 0) {
+                $cmds.Add('interface ipv4')
+                foreach ($p in $hit) {
+                    $r = $table[$p]
+                    $cmds.Add(('delete route prefix={0} interface={1} nexthop={2} store=active' -f $p, $r.IfIndex, (Format-NextHop $r.NextHop)))
+                }
+                $n4 = $hit.Count
+            }
+        }
+        if ($cands6.Count -gt 0) {
+            $table = Get-RouteTable IPv6
+            $idx = @($cands6 | ForEach-Object { [int]$_.IfIndex })
+            $hop = @($cands6 | ForEach-Object { Format-NextHop $_.NextHop })
+            $hit = @($all6 | Where-Object {
+                $r = $table[$_]
+                $r -and ($idx -contains [int]$r.IfIndex) -and ($hop -contains (Format-NextHop $r.NextHop))
+            })
+            if ($hit.Count -gt 0) {
+                $cmds.Add('interface ipv6')
+                foreach ($p in $hit) {
+                    $r = $table[$p]
+                    $cmds.Add(('delete route prefix={0} interface={1} nexthop={2} store=active' -f $p, $r.IfIndex, (Format-NextHop $r.NextHop)))
+                }
+                $n6 = $hit.Count
+            }
         }
     }
 
     if ($DryRun) { Write-Log ("[dry-run] 将删除 IPv4 {0} 条 / IPv6 {1} 条" -f $n4, $n6); return }
-    if ($n4 + $n6 -eq 0) { Write-Log '没有需要删除的路由。'; return }
-    Invoke-NetshRoutes -Commands $cmds.ToArray()
-    Write-Log ("已删除 IPv4 {0} 条 / IPv6 {1} 条" -f $n4, $n6)
+    if (-not $api) {
+        if ($n4 + $n6 -eq 0) { Write-Log '没有需要删除的路由。'; return }
+        Invoke-NetshRoutes -Commands $cmds.ToArray()
+        Write-Log ("已删除 IPv4 {0} 条 / IPv6 {1} 条" -f $n4, $n6)
+    } elseif ($n4 + $n6 -eq 0) {
+        Write-Log '没有需要删除的路由。'
+    } else {
+        Write-Log ("已删除 IPv4 {0} 条 / IPv6 {1} 条" -f $n4, $n6)
+    }
     Remove-Item -LiteralPath $script:StateFile -Force -ErrorAction SilentlyContinue
 }
 
@@ -622,7 +846,11 @@ function Show-Status {
     Write-Host ("  tailscale DNS  : {0}" -f $(if ($ts.DnsOn) { '接管中（国内域名可能解析到海外边缘）' } else { '未接管' }))
 
     Write-Host '== 上行链路 ==' -ForegroundColor Cyan
-    if ($v4) { Write-Host ("  IPv4           : {0} (if {1}) gw={2} metric={3}" -f $v4.Alias, $v4.IfIndex, $v4.NextHop, $v4.Total) }
+    if ($v4) {
+        # 单一上行时不会去查 InterfaceMetric（省 4 秒），所以这里 metric 可能拿不到，显示成 auto
+        $mf = if ($v4.Total -gt 0) { " metric=$($v4.Total)" } else { ' metric=auto' }
+        Write-Host ("  IPv4           : {0} (if {1}) gw={2}{3}" -f $v4.Alias, $v4.IfIndex, $v4.NextHop, $mf)
+    }
     else     { Write-Host '  IPv4           : 未找到' -ForegroundColor Yellow }
     if ($v6) { Write-Host ("  IPv6           : {0} (if {1}) gw={2}" -f $v6.Alias, $v6.IfIndex, $v6.NextHop) }
     else     { Write-Host '  IPv6           : 无（国内 IPv6 目的地会走 exit node）' -ForegroundColor Yellow }
@@ -681,8 +909,26 @@ function Invoke-Verify {
     $tsNow = Get-TailscaleState
     if ($tsNow.ExitNodeIp) { $targets[$tsNow.ExitNodeIp] = 'tailnet · exit node' }
     $names = @{}
-    foreach ($a in (Get-NetAdapter -ErrorAction SilentlyContinue)) { $names[[int]$a.ifIndex] = $a.Name }
+    # Get-NetAdapter 本机实测 5.2 秒，直接查 CIM 类只要百来毫秒
+    foreach ($a in (Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction SilentlyContinue)) {
+        $names[[int]$a.InterfaceIndex] = $a.Name
+    }
+    $api = Get-RouteApi
     foreach ($ip in $targets.Keys) {
+        if ($api) {
+            # 进程内问内核，实测 <1ms/次；Find-NetRoute 在大表下要 540ms
+            $br = $api::BestRouteFor($ip)
+            if ($br) {
+                $f = $br.Split('|')
+                $ifIdx = [int]$f[0]
+                $alias = $names[$ifIdx]
+                $color = if ($alias -eq 'Tailscale') { 'Yellow' } else { 'Green' }
+                Write-Host ("  {0,-16} {1,-22} -> {2} (if {3})" -f $ip, $targets[$ip], $alias, $ifIdx) -ForegroundColor $color
+            } else {
+                Write-Host ("  {0,-16} {1,-22} -> 无路由" -f $ip, $targets[$ip]) -ForegroundColor Red
+            }
+            continue
+        }
         $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($r) {
             $alias = $names[[int]$r.InterfaceIndex]

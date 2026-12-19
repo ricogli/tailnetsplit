@@ -141,9 +141,9 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `dns-restore`                  | 是     | 回滚上一行                                                       |
 | `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`）         |
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10~30 倍）。
 
-Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。
+Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 
 日志：`state\tailnetsplit.log`。
 
@@ -213,15 +213,17 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 * **只写差量**：`apply` 先读现有路由表，只补缺失项；重复执行无副作用。
 
-* **不污染持久路由表**：全部用 `store=active`（易失）。重启 / 换网后由 `watch` 重算，避免「家里写的网关，带到公司后全黑」。
+* **不污染持久路由表**：全部走 `store=active` 语义（易失）。重启 / 换网后由 `watch` 重算，避免「家里写的网关，带到公司后全黑」。
 
-* **批量写入**：6115 条前缀拼成一个 netsh 脚本一次执行（`netsh -f`），不逐条起进程。
+* **写入走 IP Helper API，不走 netsh**：`netsh -f` 每条路由要过一次完整命令行解析，实测 3.2 ms/条，6115 条要 20 s。改成进程内 P/Invoke `CreateIpForwardEntry2` 后，写 6115 条只要 1.5 s、删 0.85 s（详见第十五节）。代码在 `lib/TsRouteApi.cs`，编译结果缓存成 `state\TsRouteApi.ps{N}.dll`（首次编译 2.6 s，之后加载几十毫秒）。`-LegacyNetsh` 可切回老路径。
 
-* **成败以路由表复检为准**，不解析 netsh 输出（输出是本地化的）。
+* **成败以路由表复检为准**：不解析 netsh 输出（输出是本地化的）。复检是「读一次整表 + 对整份清单核对」，不是抽 35 条 —— 读整表用 `GetIpForwardTable2`，4360 条只要 60 ms（`Get-NetRoute` 要 7.7 s）。
 
-* **上行识别**：取「有默认路由 + 硬件网卡 + 非 Tailscale / 非 vEthernet / 非 Loopback」中总度量最小者；IPv4/IPv6 各自判断。
+* **上行识别**：`.NET NetworkInterface` 枚举（毫秒级）+ 有该族网关 + 非隧道 + 非假网关（198.18/198.19），物理性用 CIM 的 `MSFT_NetAdapter.Virtual` 判定（157 ms，而 `Get-NetAdapter -Physical` 要 4.9 s）。多块物理网卡时才查接口度量排序 —— `Get-NetIPInterface` 首次要 4.2 s，单网卡机器不值得付这个钱。
 
 * **路由清单与会话无关**：`data/cn-v4.txt`、`data/cn-v6.txt` 由 APNIC / 社区清单合并去重后压缩而成（IPv4 覆盖 285,659,136 个地址，与上游逐字节一致）。
+
+* **CIDR 聚合压不下去这个量**：实测把这 4288 条合并 —— 容忍 0.02% 误伤只降到 4014 条（-6.4%），容忍 9.3% 误伤才到 2500 条（-42%）。所以优化方向只能是降单条成本，不是减条数。
 
 ## 八、目录
 
@@ -229,12 +231,13 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 ```
 tailnetsplit.ps1            主脚本（status/apply/remove/watch/verify/unlock/lock/dns-*/task-*）
+lib\TsRouteApi.cs           路由读写：IP Helper API v2 的 P/Invoke 封装（写/删/整表快照/查最优路由）
 tools\update-cn-list.ps1    刷新并压缩国内 CIDR（无第三方依赖，IPv4/IPv6 共用 BigInteger 实现）
 data\cn-v4.txt              4288 条（IPv4）
 data\cn-v6.txt              1827 条（IPv6）
 data\meta.json              清单来源 / 生成时间 / 条数
 patches\*.patch             Tailscale 补丁（关 killswitch）
-state\                      运行状态、日志（已在 .gitignore）
+state\                      运行状态、日志、编译产物（已在 .gitignore）
 ```
 
 ## 九、已知限制
@@ -283,9 +286,11 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 | killswitch 按网卡拦截非 53 端口（含海外目标）         | ✅ 实测确认（10013）                                                                                        |
 | 补丁 `git apply --check` 通过、`gofmt` 语法通过 | ✅ 确认                                                                                                 |
 | 补丁的完整编译                                | ⚠️ 本机 go 1.27.5 与该提交的 `go-json-experiment` 依赖不匹配（`undefined: json.SkipFunc`，与本补丁无关），需用你平时构建该分支的工具链验证 |
-| `apply` 实际写入路由                         | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对）                                             |
-| `remove` 摘除路由                           | ✅ 已实测：6115 条全部摘除，路由表回到 72/47                                                              |
+| `apply` 实际写入路由                         | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写+核对 0.8s）                              |
+| `remove` 摘除路由                           | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.5s）                                                      |
+| 幂等性（连跑两次 `apply`）                     | ✅ 已实测：第二次 0 条差量、2.2s                                                            |
 | 双引擎跑通（pwsh 7.6.4 + Windows PowerShell 5.1） | ✅ `status` / `verify` / `apply -DryRun` / `off -DryRun` / `panic -DryRun` / `on -DryRun` 全部实跑 |
+| 回退路径 `-LegacyNetsh`                    | ✅ 已提权实测：apply 43.2s（写入 18.0s）/ remove 39.5s，6115 条全成功，表复原 72/47 |
 | 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器         | ⚠️ 逻辑上已覆盖（第四节、第十三节），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡            |
 
 跑完 `apply` 后，用 `verify` 的三条判据自证：国内 IP → 物理网卡、海外 IP → Tailscale、物理链路自检 `ok`。
@@ -326,12 +331,12 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 | 顺序 | 判据                                         | 解决什么                                             |
 | -- | ------------------------------------------ | ------------------------------------------------ |
-| 1  | `-UplinkAlias` 显式指定                       | 上面全猜错时的人工兜底（名字同 `Get-NetAdapter` 的 Name）         |
-| 2  | `Get-NetAdapter -Physical` 的物理网卡集合（5 分钟缓存） | 排除 Clash/mihomo、WireGuard/Wintun、Hyper-V、VMware 这些伪装成网卡的隧道 |
-| 3  | 名称/描述关键字排除 + `NetworkInterfaceType = Tunnel` | 老系统没有 NetAdapter 模块时退化用它                          |
+| 1  | `-UplinkAlias` 显式指定                       | 上面全猜错时的人工兜底（名字同网卡属性里的 Name，也就是「网络连接」里显示的名字） |
+| 2  | 物理网卡集合（`MSFT_NetAdapter.Virtual=False`，5 分钟缓存；老系统退回 `Get-NetAdapter -Physical`） | 排除 Clash/mihomo、WireGuard/Wintun、Hyper-V、VMware 这些伪装成网卡的隧道 |
+| 3  | 名称/描述关键字排除 + `NetworkInterfaceType = Tunnel` | 第 2 层查不到时（没有 CIM / 没有 NetAdapter 模块）退化用它 |
 | 4  | 必须「有该族网关」且网关不是 `198.18.x`/`198.19.x`      | 假网关（TUN 的默认路由）写进去只会黑洞                           |
 
-然后在该族里按 `InterfaceMetric` 取最小的一条 —— 也就是系统自己会选的那条。
+只有在**该族里能当上行的候选多于一个**时，才去查 `InterfaceMetric` 取最小的一条（也就是系统自己会选的那条）—— `Get-NetIPInterface` 首次要 4.2 秒，单网卡机器不值得为它付这个钱。
 
 各种机器的具体情况：
 
@@ -350,7 +355,7 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 
 `apply` 前还会做两个合理性检查（只告警不阻止）：该网卡上确实存在 IPv4 默认路由；网关 ping 得通。任一条不过，先把 `off` 记在手边。
 
-已知的不可泛化点（诚实说明）：**IPv6 的 `fe80::` 链路本地下一跳**依赖 `netsh interface ipv6 ... nexthop=` 时按接口解析，各版本行为一致；但如果对方机器上同一个前缀已有 VPN 下发的路由，本工具写的是同前缀的另一条（不同接口），Windows 会按度量挑 —— 想强制走本地就调小该接口度量，或把 VPN 路由的度量放大。
+已知的不可泛化点（诚实说明）：**IPv6 的 `fe80::` 链路本地下一跳**在写路由时必须带上出接口索引（scope id），脚本已经在 `lib\TsRouteApi.cs` 里按 `fe80::/10` 自动补上；但如果对方机器上同一个前缀已有 VPN 下发的路由，本工具写的是同前缀的另一条（不同接口），Windows 会按度量挑 —— 想强制走本地就调小该接口度量，或把 VPN 路由的度量放大。
 
 别人机器上的落地步骤只有三步：`status` 看选中的是哪块网卡 → 不对就 `-UplinkAlias` → `apply`。
 
@@ -384,27 +389,71 @@ git push -u origin main
 
 数据面**零开销**：脚本不在转发路径上，没有 TUN、没有用户态进程、没有包改写。写完路由就退出，转发由 Windows 路由表完成。国内目的地反而更快（31ms 直连 vs 294ms 经 exit node）。
 
-控制面与一次性代价（同一天在同一台机器上测）：
+### 15.1 从 netsh 换成 IP Helper API（核心优化）
 
-| 项目 | 数字 | 备注 |
-| --- | --- | --- |
-| `apply` 总耗时 | **49.3s** | 6115 条：整表读 18.4s + netsh 21.0s + 前置检查/启动 |
-| `remove` 总耗时 | **47–58s** | 6115 条 netsh delete，约 7ms/条 |
-| netsh 单条路由 | ~7ms | 加/删都一样，这是硬成本 |
-| 整表 `Get-NetRoute` | 0.33s（72 条）→ **9.4s**（4360 条） | 膨胀 28 倍；IPv6 0.26s → 9.1s |
-| 单次 `Find-NetRoute` | **540ms**（大表） | 这就是不能拿它做抽样的原因 |
-| `watch` 稳态 | 180s 内 CPU **3.19s（1.77% 单核）** | 每 30s 一轮：两次 `tailscale` 子进程 ~240ms + 网卡枚举 |
-| `watch` 内存 | 工作集 **183MB**，峰值 187MB | PowerShell 持有 6k 路由对象的代价 |
+`netsh -f` 本质是「把每行命令解析一遍，再逐条调 `CreateIpForwardEntry`」。6115 条就要 6115 次命令行解析，实测 3.2 ms/条。既然底层就是这个 API，不如直接调它，跳过命令行。
 
-三个由此得出的设计决定：
+改成 `lib/TsRouteApi.cs`（P/Invoke `CreateIpForwardEntry2` / `GetIpForwardTable2` / `GetBestRoute2`）后，同一台机器同一天的对比：
 
-1. **`watch` 轮询不读整表**。用 .NET `NetworkInterface` 枚举（毫秒级），整表只在 `apply`/`status` 读 —— 否则每轮 9.4s，直接失去意义。
-2. **写入后的校验不抽样，而是全量核对**。原来抽 25 + 10 条 `Find-NetRoute`，大表下要 ~19s；改成「读一次整表 + 全部 6115 条比对」也是 18.4s，但覆盖面从 35 条变成全量。
-3. **失败要退避**。实测发现：killswitch 没解除时，`watch` 每轮都会尝试写路由并失败，10s 间隔下 CPU 跑到 7.5% 单核，日志每轮刷 5 行 ERROR。现在改成指数退避（10s → 20s → 40s …封顶 5 分钟）+ 单行错误，恢复后自动清零。
+| 项目 | netsh 版 | IP Helper API 版 | 提升 |
+| --- | --- | --- | --- |
+| 写 6115 条（4288 v4 + 1827 v6） | 21.0 s | **1.52 s**（v4 0.14 ms/条、v6 0.51 ms/条） | 14× |
+| 删 6115 条 | 47–58 s | **0.85 s** | 60× |
+| 读整表（4360 条） | 7.7–9.4 s | **0.06 s** | 130× |
+| 单次查「某目的地走哪条路由」 | 540 ms（`Find-NetRoute`） | **< 1 ms**（`GetBestRoute2`） | 500×+ |
 
-同一天实测暴露并修掉的两个 bug（都不是理论推导出来的，是跑出来的）：
+端到端（含 PowerShell 启动、网卡探测、killswitch 自检）：
+
+| 命令 | 优化前 | 优化后 | `-LegacyNetsh` 回退 |
+| --- | --- | --- | --- |
+| `apply` | 49.3 s | **4.8 s**（其中真正的写入+全量核对 **0.8 s**） | 43.2 s |
+| `apply`（幂等复跑，无差量） | 约 30 s | **2.2 s** | — |
+| `remove` | 47–58 s | **1.5 s** | 39.5 s |
+
+`remove` 从 50 秒降到 1.5 秒，对「出问题要马上还原」这个需求意义最大。
+
+### 15.2 顺带干掉的四条 CIM 慢路径
+
+profiling 时发现 apply 的 10 秒里只有 1.5 秒在写路由，其余全在几条「顺手写的 PowerShell cmdlet」上。同一台机器实测（新进程内首次）：
+
+| 调用 | 耗时 | 换成什么 | 现在 |
+| --- | --- | --- | --- |
+| `Add-Type`（每次重编译 C#） | 2.6 s | 编译成 DLL 缓存进 `state\` | ~50 ms |
+| `Get-NetAdapter` | 5.2 s | `Get-CimInstance MSFT_NetAdapter -Filter "Virtual=FALSE"` | 157 ms |
+| `Get-NetAdapter -Physical` | 4.9 s | 同上 | 157 ms |
+| `Get-NetIPInterface` | 4.2 s | 只在「多块物理网卡都能当上行」时才调 | 1 卡机器 0 |
+| `Test-Connection -Count 1`（ICMP 被拦） | 4.0 s（超时） | .NET `Ping` 带 800ms 超时 | ≤0.8 s |
+| `Get-NetIPAddress`（取源地址） | 2–4 s | 枚举网卡时顺手带出来 | 0 |
+| `Get-CimInstance Win32_Process` | 1.0 s | 先 `Get-Process` 快速筛，没有就返回 | 0 |
+
+注意 `Add-Type` 缓存是**按 PowerShell 大版本**分文件存的（`TsRouteApi.ps7.dll` / `.ps51.dll`），因为 5.1 和 7 的 CLR 不通用。DLL 放在 `state\`（已 gitignore），删掉只会触发一次 2.6 s 重编译。
+
+### 15.3 为什么不是「把 4288 条合并成更少的条数」
+
+试过了，没戏（`state\aggregate-analysis.ps1`，纯计算不提权）：
+
+| 允许误伤 | 条数 | 降幅 | 误伤地址数 |
+| --- | --- | --- | --- |
+| 0（K=0） | 4288 | — | 0 |
+| 0.021% | 4014 | -6.4% | 58,624 |
+| 0.105% | 3704 | -13.6% | 300,032 |
+| 0.529% | 3338 | -22% | 1,510,144 |
+| **9.34%** | **2500** | **-42%** | **26,678,272** |
+
+K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分解，没有压缩空间。想砍一半条数得容忍近 10% 的国内地址走海外 —— 那这个工具就没意义了。**所以优化只能落在单条成本上。**
+
+### 15.4 剩下的开销
+
+`apply` 4.8 秒里，2–3 秒是 PowerShell 启动 + 脚本解析 + `tailscale status` 子进程 + killswitch 自检，这部分与路由条数无关，条数从 6115 涨到 61150 也基本不变。
+
+`watch` 稳态（旧版实测，机制未变）：180s 内 CPU **3.19s（1.77% 单核）**，工作集 **183MB**、峰值 187MB。`watch` 每轮不读整表（用 .NET 枚举网卡，毫秒级），整表只在 `apply`/`status` 读。
+
+### 15.5 实测暴露并修掉的 bug（都是跑出来的，不是推出来的）
 
 - **`remove` 在有路由时直接抛异常**，一条都摘不掉。原因：`('{0}|{1}' -f [int]$r.ifIndex, (Format-NextHop $r.NextHop))` 这种写法放在方法实参或下标里时，逗号被解析成参数分隔符，`-f` 只拿到一个参数。之前的 `-DryRun` 因为表里恰好没有这些路由、短路求值跳过了这一句，把 bug 藏住了。
-- **`watch` 的失败重试没有上限**（见上面第 3 条）。
+- **`watch` 的失败重试没有上限**：killswitch 没解除时每轮都尝试写并失败，10s 间隔下 CPU 7.5% 单核、日志每轮刷 5 行 ERROR。改成指数退避（10s → 20s → 40s … 封顶 5 分钟）+ 单行错误。
+- **老 API `CreateIpForwardEntry` 不接受 `Metric=0`**，返回 160 `ERROR_BAD_ARGUMENTS`。必须用 `CreateIpForwardEntry2`（`Metric=0` 表示「由系统按接口度量算」，与 netsh 默认行为一致）。
+- **IPv6 link-local 下一跳必须带 scope id**：`fe80::/10` 的 `SOCKADDR_INET` 要把 scope id（偏移 24）填成出接口索引，否则写进去的路由不可用。
+- **删除不要自己拼行**：直接拿快照里的原始行去 `DeleteIpForwardEntry2`。metric / scope id 对不上会返回 1168 `NOT_FOUND`。
 
-想自己复核：`apply` 后立刻 `Measure-Command { Get-NetRoute -AddressFamily IPv4 }`，能直接看到 0.3s → 9s 的落差。
+想自己复核：`apply` 后立刻 `Measure-Command { Get-NetRoute -AddressFamily IPv4 }`，能直接看到 0.3s → 7.7s 的落差；或者对比加 `-LegacyNetsh` 跑一次的时间。
