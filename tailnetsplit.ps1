@@ -1236,7 +1236,12 @@ function Invoke-TaskInstall {
     # 必须带 -AutoUnlock：没打补丁的机器上，重启后 killswitch 会跟着 exit node 回来，
     # 此时 watch 里的 apply 会被 killswitch 检查拒绝，自动分流永远恢复不了。
     # 打了补丁的机器不会进入 blocked 状态，这段逻辑自然不触发。
-    $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1} -AutoUnlock' -f $PSCommandPath, $IntervalSeconds)
+    # 另外把 -UplinkAlias / -LegacyNetsh 一并透传：SYSTEM 下启动时环境与当前会话不同，
+    # 多网卡机器若不指定，Get-Uplink 可能选到别的网卡。
+    $extra = ''
+    if ($UplinkAlias) { $extra += (' -UplinkAlias "{0}"' -f $UplinkAlias) }
+    if ($LegacyNetsh) { $extra += ' -LegacyNetsh' }
+    $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1} -AutoUnlock{2}' -f $PSCommandPath, $IntervalSeconds, $extra)
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
@@ -1305,18 +1310,22 @@ function Invoke-Watch {
             }
             if ($noUplinkLogged) { Write-Log '物理上行恢复，继续守护'; $noUplinkLogged = $false; $last = '' }
             $sig = New-StateSignature -V4 $v4 -V6 $v6 -Ts $ts
-            if ($sig -ne $last) {
-                Write-Log ("拓扑变化，重算（exit node={0}, 上行={1}/{2}）" -f $ts.ExitNodeName, $v4.Alias, $v4.NextHop)
-                Invoke-Apply -Quiet
-                $last = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
-            }
+            # 必须先解锁再写路由。没打补丁的机器上，Invoke-Apply 一旦测到 killswitch 就 throw，
+            # 这段原先排在 apply 之后，throw 直接跳进 catch，AutoUnlock 永远轮不到执行 ——
+            # 表现就是「装了开机任务、日志一直刷 ERROR、分流永远不生效」。
             if ($AutoUnlock) {
                 $bypass = Test-EgressBypass -Uplink $v4 -TimeoutMs 2000
                 if ($bypass.State -eq 'blocked' -and ((Get-Date) - $lastKillAttempt).TotalMinutes -ge 1) {
                     $lastKillAttempt = Get-Date
-                    Write-Log '物理链路被 killswitch 拦截，尝试解锁…' 'WARN'
+                    Write-Log '物理链路被 killswitch 拦截，先解锁再写路由…' 'WARN'
                     Invoke-Unlock
+                    $sig = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
                 }
+            }
+            if ($sig -ne $last) {
+                Write-Log ("拓扑变化，重算（exit node={0}, 上行={1}/{2}）" -f $ts.ExitNodeName, $v4.Alias, $v4.NextHop)
+                Invoke-Apply -Quiet
+                $last = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
             }
             # 成功一轮：清退避
             if ($fails -gt 0) { Write-Log ("watch 恢复正常（此前连续失败 {0} 次）" -f $fails); $fails = 0 }
