@@ -10,11 +10,14 @@
 
     注意：Tailscale 在启用 exit node 时会同时开启 wireguard-windows 的 killswitch
     （WFP 层拦截一切非隧道接口的出站），此时单纯加路由会被拦掉（WSAEACCES 10013）。
-    需要配套的 Tailscale 补丁（patches\），或用 -Action unlock 临时解锁。
+    apply / setup 会自动解除这一层（等同于 unlock），用户不必记住先后顺序；
+    想要永久生效、且不再动 Tailscale 进程，就打 patches\ 里的补丁。
 
 .PARAMETER Action
+    setup         一条命令走完：写路由 → DNS 分流（killswitch 自动处理，需管理员）。
+                  新手只需要这一条 + task-install
     status        查看当前状态（无需管理员）
-    apply         写入国内直连路由（需管理员）
+    apply         写入国内直连路由（需管理员）。检测到 killswitch 会先自动解锁再写
     remove        移除本工具写入的路由（需管理员）
     watch         常驻守护：网络/出口变化时自动重算（需管理员）
     verify        验证分流：先看内核会把每个目的地送到哪块网卡，再真发请求看两个方向
@@ -22,6 +25,8 @@
     log           看日志尾部，按 WARN/ERROR 上色（-Lines 控制行数，无需管理员）
     unlock        临时关掉 killswitch（结束 tailscaled 的 /firewall 子进程，需管理员）
     lock          重启 Tailscale 服务恢复 killswitch（需管理员）
+    dns-domestic  把 DNS 交回国内，MagicDNS 用 NRPT 保住（需管理员）
+    dns-restore   还原 DNS 配置（需管理员）
     task-install  注册开机自启的守护计划任务（需管理员）
     task-remove   删除该计划任务（需管理员）
 
@@ -32,17 +37,16 @@
     log 动作显示的行数，默认 40。
 
 .EXAMPLE
-    pwsh -File .\tailnetsplit.ps1 status
-    pwsh -File .\tailnetsplit.ps1 apply
+    pwsh -File .\tailnetsplit.ps1 setup
+    pwsh -File .\tailnetsplit.ps1 task-install
     pwsh -File .\tailnetsplit.ps1 verify
-    pwsh -File .\tailnetsplit.ps1 verify -NoProbe
+    pwsh -File .\tailnetsplit.ps1 status
     pwsh -File .\tailnetsplit.ps1 log -Lines 120
-    pwsh -File .\tailnetsplit.ps1 watch
 #>
 [CmdletBinding()]
 param(
     [ValidateSet('status', 'apply', 'remove', 'watch', 'verify', 'log', 'on', 'off', 'panic',
-                 'unlock', 'lock', 'dns-domestic', 'dns-restore', 'task-install', 'task-remove')]
+                 'unlock', 'lock', 'dns-domestic', 'dns-restore', 'task-install', 'task-remove', 'setup')]
     [string]$Action = 'status',
 
     # 只打印计划，不修改系统
@@ -666,29 +670,53 @@ function Invoke-Apply {
         Write-Log ("注意：ping 不通网关 {0}（ICMP 可能被禁）。若写完后国内全黑，先跑 off。" -f $v4.NextHop) 'WARN'
     }
 
+    # 防呆 1：没开 exit node 时国内流量本来就走本地，这 6115 条纯属污染路由表。
+    # 只有 Tailscale 明确在跑（读到了状态）才拦；读不到状态时只警告 ——
+    # 免得把「tailscale 命令超时」误判成「没开 exit node」。
     if (-not $ts.ExitNodeOn) {
-        Write-Log '当前没有启用 exit node，国内流量本来就是直连，无需写路由。' 'WARN'
+        if ($ts.Running) {
+            if ($Force) {
+                Write-Log '当前没有启用 exit node，但指定了 -Force，仍继续写。' 'WARN'
+            } elseif ($Quiet) {
+                Write-Log '当前没有启用 exit node，本轮跳过（国内本来就是直连）。' 'WARN'
+                return
+            } else {
+                Write-Log '当前没有启用 exit node：国内流量本来就直连，写这 6115 条只会污染路由表。' 'ERROR'
+                Write-Log '  确实要先铺路（比如 exit node 正在重连）就加 -Force。' 'ERROR'
+                throw '没有启用 exit node，已中止（未写任何路由）。'
+            }
+        } else {
+            Write-Log '读不到 Tailscale 状态（服务没在跑？），无法确认 exit node；继续写，若异常先跑 off。' 'WARN'
+        }
+    }
+
+    # 防呆 2：路由写对了，但 DNS 还在 Tailscale 手里 —— 国内域名会被解析到海外边缘，
+    # 站点照样绕到 exit node 出去。这是「以为配好了其实没生效」最常见的一种。
+    if ($ts.DnsOn -and -not $Quiet) {
+        Write-Log '提示：Tailscale 仍在接管 DNS，国内域名可能被解析到海外边缘 —— 路由对了站点仍可能走 exit node。用 dns-domestic（或 setup）一并分流。' 'WARN'
     }
 
     $ks = Get-KillswitchProcess
     $bypass = Test-EgressBypass -Uplink $v4
     if ($ks.Count -gt 0 -or $bypass.State -eq 'blocked') {
-        if ($DryRun -and -not $Force) {
-            Write-Log ('预演：检测到 killswitch 拦截（{0}），正式执行前需先 unlock 或打补丁。' -f $bypass.State) 'WARN'
-        } elseif (-not $Force) {
-            if ($Quiet) {
-                # watch 每轮都会走到这里，只留一行，别把日志刷爆
-                throw ("killswitch 仍拦截非隧道出站（{0}）：需打补丁或先 unlock" -f $bypass.State)
-            }
-            Write-Log '检测到 Tailscale 的 exit-node killswitch 正在拦截非隧道出站。' 'ERROR'
-            Write-Log ("  真实出站自检：{0}（{1}）" -f $bypass.State, $bypass.Detail) 'ERROR'
-            Write-Log '  处理方式二选一：' 'ERROR'
-            Write-Log '    a) 给 Tailscale 打补丁 patches\tailscale-allow-non-default-routes.patch 并重新编译（推荐，永久生效）' 'ERROR'
-            Write-Log '    b) 先跑 tailnetsplit.ps1 unlock（临时，重启/重连后失效）' 'ERROR'
-            Write-Log '  确实要硬写路由可用 -Force（此时国内流量仍会被拦，等于白写）。' 'ERROR'
-            throw 'killswitch 未解除，已中止。'
+        if ($DryRun) {
+            Write-Log ('预演：检测到 killswitch 拦截（{0}），正式执行时会先自动解锁，再写路由。' -f $bypass.State) 'WARN'
+        } elseif ($Force) {
+            Write-Log '检测到 killswitch，但指定了 -Force，直接写路由（国内流量仍会被拦，等于白写）。' 'WARN'
         } else {
-            Write-Log '检测到 killswitch，但指定了 -Force，继续写路由。' 'WARN'
+            # 防呆 3：顺序记反（先 apply 后 unlock）不该变成一堆 ERROR 让人以为工具坏了。
+            # apply 的本意就是让分流真正生效，既然拦着，就顺手解开再继续 —— 用户不必记住顺序。
+            Write-Log ("检测到 killswitch 拦截（{0}），自动解锁后再写路由…" -f $bypass.State) 'WARN'
+            Invoke-Unlock
+            $bypass = Test-EgressBypass -Uplink $v4
+            if ($bypass.State -ne 'ok') {
+                Write-Log ("自动解锁后自检仍为 {0}（{1}）。" -f $bypass.State, $bypass.Detail) 'ERROR'
+                Write-Log '  拦截不是来自 /firewall 子进程，unlock 解不掉。两条路：' 'ERROR'
+                Write-Log '    a) 打补丁 patches\tailscale-allow-non-default-routes.patch 并重编（永久生效）' 'ERROR'
+                Write-Log '    b) 排查其它 VPN / 安全软件注入的 WFP 规则' 'ERROR'
+                throw 'killswitch 无法解除，已中止（未写任何路由）。'
+            }
+            Write-Log '自动解锁成功，继续写路由。'
         }
     }
 
@@ -1425,6 +1453,32 @@ function Invoke-DnsRestore {
     Write-Log 'DNS 已恢复：Tailscale 重新接管解析，网卡 DNS 回到 DHCP。'
 }
 
+function Invoke-Setup {
+    <# 一条命令走完分流配置，替用户记住顺序。
+       先做前提检查，再按「DNS → 路由」执行：
+       apply 内部已能在被 killswitch 拦住时自动解锁，所以不必显式先 unlock。 #>
+    $ts = Get-TailscaleState
+    if ($ts.Running -and -not $ts.ExitNodeOn) {
+        Write-Log '当前没有启用 exit node，分流没有意义（国内本来就走本地）。' 'ERROR'
+        Write-Log '  先 tailscale up --exit-node=<节点>，再跑 setup。' 'ERROR'
+        throw '没有启用 exit node，setup 已中止（未改动任何配置）。'
+    }
+
+    if ($DryRun) {
+        Write-Log '[dry-run] 将执行 dns-domestic（关掉 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS）'
+        Write-Log '[dry-run] 将执行 apply（写 6115 条国内路由；killswitch 在拦会先自动解锁）'
+        return
+    }
+
+    Write-Log '=== setup：DNS 分流 → 写路由（killswitch 会自动处理）==='
+    Invoke-DnsDomestic
+    Invoke-Apply
+
+    Write-Log ''
+    Write-Log '=== setup 完成 ==='
+    Write-Log '下一步：verify 看两个方向的实际公网 IP；要开机自启再跑 task-install。'
+}
+
 # ---------------------------------------------------------------- 入口
 
 switch ($Action) {
@@ -1432,6 +1486,7 @@ switch ($Action) {
     'verify'   { Invoke-Verify }
     'log'      { Invoke-Log }
     'apply'    { Assert-Admin '写路由'; Invoke-Apply }
+    'setup'    { Assert-Admin '配置分流'; Invoke-Setup }
     'remove'   { Assert-Admin '删路由'; Invoke-Remove }
     'on'       { Assert-Admin '启用分流'; Invoke-On }
     'off'      { Assert-Admin '停用分流'; Invoke-Off }

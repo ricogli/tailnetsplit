@@ -80,38 +80,58 @@
 
 ## 三、快速开始
 
-
+**两条命令就能跑起来**（都可弹 UAC，不需要你记顺序）：
 
 ```
 cd D:\github\tailnetsplit
 
-# 0）刷新国内清单（可选，默认已带 2026-12-19 的快照）
+# 一条走完：处理 killswitch → 写 6115 条路由 → DNS 分流
+pwsh -File .\tailnetsplit.ps1 setup
+
+# 确认两个方向真的分开了
+pwsh -File .\tailnetsplit.ps1 verify
+
+# 可选：开机自启（之后就不用手动跑任何东西）
+pwsh -File .\tailnetsplit.ps1 task-install
+```
+
+`setup` 内部按「DNS → 路由」执行，任一步失败都会停下并说清原因。想看它打算做什么，先加 `-DryRun`：
+
+```
+pwsh -File .\tailnetsplit.ps1 setup -DryRun
+```
+
+### 如果你想一步步来
+
+顺序也不会踩坑 —— `apply` 检测到 killswitch **会自动解锁再继续**，不必先记着跑 `unlock`：
+
+```
+# 0）刷新国内清单（可选，仓库默认已带快照）
 pwsh -File .\tools\update-cn-list.ps1
 
 # 1）看现状（不需要管理员）
 pwsh -File .\tailnetsplit.ps1 status
 pwsh -File .\tailnetsplit.ps1 verify
 
-# 2）解除 killswitch ——二选一。必须先做：第 3 步一旦测到 killswitch 会直接拒绝执行（不是写了没用，是根本不写）
-#    2a. 临时：结束 killswitch 子进程（立即生效，重启/重连后失效）
-pwsh -File .\tailnetsplit.ps1 unlock
-#    2b. 永久：打补丁重编 Tailscale，然后设机器级环境变量（见 patches\README.md）
-
-# 3）写路由（管理员；脚本会自己弹 UAC）
+# 2）写路由。killswitch 在拦？脚本自己会解开，不用你先 unlock
 pwsh -File .\tailnetsplit.ps1 apply
 
-# 4）DNS —— 必须做，不是可选项。见第五节：不做这一步，国内查询域名会被解析到海外边缘，
-#    实测「路由 4288/4288 全对、两个方向出口 IP 却是同一个 exit node IP」，等于白做
+# 3）DNS。漏了这步，路由全对也白做（第五节）
 pwsh -File .\tailnetsplit.ps1 dns-domestic
 
-# 5）开机常驻守护（管理员）。任务里已带 -AutoUnlock：重启后 killswitch 会跟着 exit node
-#    回来，watch 自己会解开，不需要人工再跑一次
+# 4）开机常驻（任务带 -AutoUnlock，重启后自己恢复）
 pwsh -File .\tailnetsplit.ps1 task-install
 ```
 
-`apply` 完成后 `verify` 的期望输出（节选）：
+### 三个防呆（都是实测过的）
 
+| 你可能犯的错 | 现在会怎样 |
+| --- | --- |
+| 忘了 unlock，直接 `apply` | 自动解锁后继续写，不报错。日志里有一行 `检测到 killswitch 拦截…自动解锁后再写路由` |
+| 只写路由、漏了 `dns-domestic` | `apply` 结束时会提示「Tailscale 仍在接管 DNS，国内域名可能被解析到海外」 |
+| 没开 exit node 就跑 `apply` | 直接拒绝并说明原因（写了也是污染路由表），`-Force` 可越过 |
 
+`setup` 完成后 `verify` 的期望输出（节选）：
 
 ```
 == 1. 路由命中 ==
@@ -128,13 +148,13 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 第 2 段会真发两个 HTTP 请求，约 2～6 秒；只想快速看路由时用 `verify -NoProbe`。
 
-**「路由写对了」和「真的能用」是两件事**，实测过两种容易自欺的状态：
+**「路由写对了」和「真的能用」是两件事**，实测过三种状态：
 
 | 现象 | 含义 |
 | --- | --- |
-| `apply` 直接报 `killswitch 仍拦截非隧道出站` | 第 2 步没做。路由一条都没写进去，不是写失败 |
-| 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | 第 4 步（`dns-domestic`）没做。国内域名被解析到海外，请求实际走了 exit node |
+| 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | DNS 没分流。国内域名被解析到海外，请求实际走了 exit node —— 跑 `dns-domestic` 或 `setup` |
 | 路由全绿、物理链路自检 `ok`、国内 IP 是家宽 | 这才是配置成功的状态 |
+| 路由一条没写、日志说「没有启用 exit node」 | 当前根本没设 exit node，分流没有对象；先 `tailscale up --exit-node=<节点>` |
 
 
 
@@ -150,7 +170,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `verify`                       | 否     | 四段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定      |
 | `verify -NoProbe`              | 否     | 同上，但跳过发请求那一步，只看路由命中（快）                                      |
 | `log`                          | 否     | 看日志尾部，WARN/ERROR 上色（`-Lines 120` 控制行数）                      |
-| `apply`                        | 是     | 按差量写入国内路由（`store=active`，不污染持久路由表）                          |
+| `setup`                        | 是     | 一条走完：DNS 分流 → 写路由（killswitch 自动处理、自动解锁）。新手只需要这条 + `task-install` |
+| `apply`                        | 是     | 按差量写入国内路由（`store=active`，不污染持久路由表）。检测到 killswitch 会先自动解锁再写 |
 | `on`                           | 是     | 总开关置 on：清掉 `PAUSED` 标记并写入路由                                 |
 | `off`                          | 是     | 总开关置 off：写 `PAUSED` 标记 + 摘除全部国内路由（watch 之后空转，不会偷偷写回）        |
 | `panic`                        | 是     | 紧急还原：先停 Tailscale 服务（瞬时回到全网直连），再清路由。见第十二节                   |
@@ -317,6 +338,37 @@ MagicDNS 直连 100.100.100.100: self.example-tailnet.ts.net -> 100.64.0.10  ✅
 从开机态到分流完成 **5 秒**。
 
 这里踩过一个坑：`AutoUnlock` 原先排在 `Invoke-Apply` **之后**。apply 一旦因 killswitch `throw`，就直接跳进 `catch` 进入退避，解锁那段永远执行不到 —— 装了开机任务也永远恢复不了分流。现在顺序是「先解锁、再写路由」。
+
+### 10.2 防呆实测（2026-12-20）
+
+**A. 故意把顺序记反：不 unlock，直接 apply**
+
+```
+[WARN] 提示：Tailscale 仍在接管 DNS，国内域名可能被解析到海外边缘…
+[WARN] 检测到 killswitch 拦截（blocked），自动解锁后再写路由…
+[INFO] 结束 killswitch 子进程 PID 37004
+[INFO] 解锁成功：物理链路直连可用（62ms）
+[INFO] 自动解锁成功，继续写路由。
+[INFO] 写入完成：IPv4 4288/4288，IPv6 1827/1827（0.6s）
+```
+
+apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 ERROR。
+
+**B. 一条 `setup`（killswitch 在拦、DNS 被接管）**
+
+```
+[INFO] === setup：DNS 分流 → 写路由（killswitch 会自动处理）===
+[INFO] 国内域名解析抽样 www.taobao.com -> 120.240.195.48,120.240.195.49
+[INFO] DNS 已切回国内。
+[WARN] 检测到 killswitch 拦截（blocked），自动解锁后再写路由…
+[INFO] 解锁成功（13ms）
+[INFO] 写入完成：IPv4 4288/4288，IPv6 1827/1827（0.4s）
+[INFO] === setup 完成 ===
+```
+
+路由 72/47 → 4360/1874（72+4288 / 47+1827）。
+
+**顺带记一个已知慢点**：`dns-domestic` 里做 MagicDNS 自检那一步实测要 **51 秒**（`Resolve-DnsName -QuickTimeout` 在 `accept-dns=false` 之后对 `100.100.100.100` 的响应等待过长）。所以 `setup` 整体约 1 分钟，主要卡在这里，不是路由慢（路由只要 0.4~0.6 秒）。
 
 ## 十一、验证状态（诚实版）
 
