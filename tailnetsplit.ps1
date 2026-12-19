@@ -98,6 +98,9 @@ $script:StateDir  = Join-Path $Root 'state'
 $script:StateFile = Join-Path $StateDir 'state.json'
 $script:PauseFile = Join-Path $StateDir 'PAUSED'
 $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
+# dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
+# 而不是把用户手动设的静态 DNS 一并清成 DHCP。
+$script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
 $script:V4File    = Join-Path $DataDir 'cn-v4.txt'
 $script:V6File    = Join-Path $DataDir 'cn-v6.txt'
 
@@ -966,7 +969,13 @@ function Invoke-Off {
     } else {
         Write-Log '如果之前用 unlock 关过 killswitch，需要 off -RestoreTailscale（或 lock）才会恢复。'
     }
-    Write-Log '已还原到「全部流量走 exit node」的原始状态。恢复分流：tailnetsplit.ps1 on'
+    # 诚实说明：off 只摘路由，不动 DNS。setup / dns-domestic 改过的 DNS 仍在生效，
+    # 这时还说"已还原到原始状态"就是撒谎 —— 用户会以为全都回去了。
+    if (Test-Path -LiteralPath $script:DnsBackupFile) {
+        Write-Log '路由已摘除，但 DNS 分流仍在生效（setup / dns-domestic 改过）。要一并还原跑：tailnetsplit.ps1 dns-restore' 'WARN'
+    } else {
+        Write-Log '已还原到「全部流量走 exit node」的原始状态。恢复分流：tailnetsplit.ps1 on'
+    }
 }
 
 function Invoke-On {
@@ -1389,6 +1398,62 @@ function Get-TailnetInfo {
     return $r
 }
 
+function Test-DnsUdp {
+    <# 直接发一个 UDP DNS 查询，超时内收到任意响应就算通。
+       为什么不用 Resolve-DnsName：实测 accept-dns=false 之后这个 cmdlet 单次要 4.6~6.7 秒，
+       而 100.100.100.100 的 UDP 响应只要 2ms —— 慢在 cmdlet，不在 DNS 本身。 #>
+    param([string]$Server, [string]$Name, [int]$TimeoutMs = 1500)
+    $udp = $null
+    try {
+        $bytes = New-Object System.Collections.Generic.List[byte]
+        # 12 字节头部：任意 ID + 标准查询 + QDCOUNT=1
+        foreach ($b in @(0x6a, 0x7b, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)) { $bytes.Add([byte]$b) }
+        foreach ($part in $Name.TrimEnd('.').Split('.')) {
+            $b = [Text.Encoding]::ASCII.GetBytes($part)
+            $bytes.Add([byte]$b.Length)
+            foreach ($x in $b) { $bytes.Add($x) }
+        }
+        $bytes.Add([byte]0)
+        foreach ($b in @(0x00, 0x01, 0x00, 0x01)) { $bytes.Add([byte]$b) }   # QTYPE=A, QCLASS=IN
+        $query = $bytes.ToArray()
+
+        $udp = New-Object System.Net.Sockets.UdpClient
+        $udp.Client.ReceiveTimeout = $TimeoutMs
+        $ep = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Parse($Server)), 53
+        [void]$udp.Send($query, $query.Length, $ep)
+        $remote = New-Object System.Net.IPEndPoint ([System.Net.IPAddress]::Any), 0
+        $resp = $udp.Receive([ref]$remote)
+        return [bool]($resp -and $resp.Length -ge 12)
+    } catch {
+        return $false
+    } finally {
+        if ($udp) { try { $udp.Close() } catch { } }
+    }
+}
+
+function Save-DnsBackup {
+    <# 只备份一次：记录第一次 dns-domestic 之前网卡上的真实 DNS。
+       之后再跑不能覆盖，否则会把「已经被我们改成 223.5.5.5」的值当成原始值存下来。 #>
+    param($Uplink)
+    if (Test-Path -LiteralPath $script:DnsBackupFile) { return }
+    try {
+        $cur = @((Get-DnsClientServerAddress -InterfaceIndex $Uplink.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
+        $corp = $true
+        try { $corp = [bool](& tailscale debug prefs 2>$null | ConvertFrom-Json).CorpDNS } catch { }
+        [pscustomobject]@{
+            ifIndex         = [int]$Uplink.IfIndex
+            alias           = $Uplink.Alias
+            serverAddresses = $cur
+            corpDns         = $corp
+            savedAt         = (Get-Date).ToString('o')
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:DnsBackupFile -Encoding utf8
+        $mode = if ($corp) { 'Tailscale 接管中' } else { '原本就不接管' }
+        Write-Log ("已备份原 DNS：{0}（{1}，{2}）" -f ($cur -join ', '), $mode, $Uplink.Alias)
+    } catch {
+        Write-Log ("没能备份原 DNS（{0}），dns-restore 会退回「重置为 DHCP」。" -f $_.Exception.Message) 'WARN'
+    }
+}
+
 function Invoke-DnsDomestic {
     <# exit node 的 DNS 会把国内域名解析到海外边缘（实测 taobao -> 155.102.x），
        导致「路由分流了但站点仍被绕到海外」。这里把 DNS 交回国内，MagicDNS 用 NRPT 兜住。 #>
@@ -1405,6 +1470,9 @@ function Invoke-DnsDomestic {
         return
     }
 
+    # 备份必须排在 accept-dns 和网卡 DNS 都还没改之前 —— 否则记下来的是「改之后」的值，
+    # dns-restore 用这份备份就会把 accept-dns 永久设成 false（实测踩过）。
+    Save-DnsBackup -Uplink $v4
     & tailscale set --accept-dns=false | Out-Null
     Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ServerAddresses $DnsServers
 
@@ -1417,19 +1485,28 @@ function Invoke-DnsDomestic {
     Clear-DnsClientCache
 
     if ($ti.SelfFqdn) {
-        $r = Resolve-DnsName $ti.SelfFqdn -Type A -QuickTimeout -ErrorAction SilentlyContinue
-        if (-not $r) {
-            Write-Log '关闭 accept-dns 后 100.100.100.100 已不再应答 MagicDNS，已撤回 NRPT 规则（请用 100.x IP 访问 tailnet 设备）。' 'WARN'
+        # 直接 UDP 探 100.100.100.100。Resolve-DnsName 在这个状态下单次要 4.6~6.7 秒（实测），
+        # 而 UDP 只要 2ms —— 慢在 cmdlet，不在 DNS。探的是「有没有应答」，不需要解析出结果。
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $ok = Test-DnsUdp -Server '100.100.100.100' -Name $ti.SelfFqdn -TimeoutMs 1500
+        $sw.Stop()
+        if (-not $ok) {
+            Write-Log '关闭 accept-dns 后 100.100.100.100 不再应答 MagicDNS，已撤回 NRPT 规则（请用 100.x IP 访问 tailnet 设备）。' 'WARN'
             Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
                 Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
         } else {
-            Write-Log 'MagicDNS 仍可通过 NRPT 规则解析。'
+            Write-Log ("MagicDNS 仍可通过 NRPT 规则解析（UDP 探测 {0}ms）。" -f $sw.ElapsedMilliseconds)
         }
     }
 
-    $test = Resolve-DnsName 'www.taobao.com' -Type A -QuickTimeout -ErrorAction SilentlyContinue |
-        Where-Object IPAddress | Select-Object -ExpandProperty IPAddress
-    Write-Log ("国内域名解析抽样 www.taobao.com -> {0}" -f ($test -join ','))
+    # 抽样也改用 UDP 直问：Resolve-DnsName 在 accept-dns=false 之后单次要 6 秒以上（实测）。
+    # 这里只需要确认「国内解析器能用」，具体解析到哪个 IP 由 verify 的实测出口来给。
+    $domDns = @($DnsServers)[0]
+    if (Test-DnsUdp -Server $domDns -Name 'www.taobao.com' -TimeoutMs 2000) {
+        Write-Log ("国内 DNS {0} 应答正常。" -f $domDns)
+    } else {
+        Write-Log ("国内 DNS {0} 没有应答，检查网络或换一个 -DnsServers。" -f $domDns) 'WARN'
+    }
     Write-Log 'DNS 已切回国内。回滚：tailnetsplit.ps1 dns-restore'
 }
 
@@ -1439,18 +1516,45 @@ function Invoke-DnsRestore {
     # 旧版只有 tailscale set 那一行判断了 $DryRun，其余三条照常执行 —— 预演反而改了系统配置。
     if ($DryRun) {
         Write-Log ("[dry-run] 删除 NRPT 规则 {0}" -f $ruleName)
-        Write-Log '[dry-run] 网卡 DNS 重置为 DHCP'
+        if (Test-Path -LiteralPath $script:DnsBackupFile) {
+            Write-Log '[dry-run] 网卡 DNS 还原为 dns-domestic 之前的备份值'
+        } else {
+            Write-Log '[dry-run] 网卡 DNS 重置为 DHCP（没有备份可依）'
+        }
         Write-Log '[dry-run] tailscale set --accept-dns=true'
         Write-Log '[dry-run] 清空 DNS 缓存'
         return
     }
     Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
-    $v4 = Get-Uplink IPv4
-    if ($v4) { Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ResetServerAddresses }
-    & tailscale set --accept-dns=true | Out-Null
+
+    # 优先按 dns-domestic 之前的备份还原。无条件 ResetServerAddresses 会把用户
+    # 手动设的静态 DNS（例如 1.1.1.1）一起清成 DHCP —— 那是"还原"变成"改坏"。
+    $bk = $null
+    if (Test-Path -LiteralPath $script:DnsBackupFile) {
+        try { $bk = Get-Content -LiteralPath $script:DnsBackupFile -Raw -Encoding utf8 | ConvertFrom-Json } catch { }
+    }
+    if ($bk) {
+        $addrs = @($bk.serverAddresses | Where-Object { $_ })
+        if ($addrs.Count -gt 0) {
+            Set-DnsClientServerAddress -InterfaceIndex ([int]$bk.ifIndex) -ServerAddresses $addrs
+            Write-Log ("网卡 DNS 已还原为备份值：{0}" -f ($addrs -join ', '))
+        } else {
+            Set-DnsClientServerAddress -InterfaceIndex ([int]$bk.ifIndex) -ResetServerAddresses
+            Write-Log '备份显示原本是 DHCP，已重置为 DHCP。'
+        }
+        $corp = if ($null -ne $bk.corpDns) { [bool]$bk.corpDns } else { $true }
+        $flag = if ($corp) { 'true' } else { 'false' }
+        & tailscale set --accept-dns=$flag | Out-Null
+        Remove-Item -LiteralPath $script:DnsBackupFile -Force -ErrorAction SilentlyContinue
+        Write-Log ("DNS 已恢复：按备份还原，accept-dns={0}" -f $flag)
+    } else {
+        $v4 = Get-Uplink IPv4
+        if ($v4) { Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ResetServerAddresses }
+        & tailscale set --accept-dns=true | Out-Null
+        Write-Log 'DNS 已恢复：Tailscale 重新接管解析，网卡 DNS 回到 DHCP（没有备份可依）。' 'WARN'
+    }
     Clear-DnsClientCache
-    Write-Log 'DNS 已恢复：Tailscale 重新接管解析，网卡 DNS 回到 DHCP。'
 }
 
 function Invoke-Setup {
@@ -1458,7 +1562,13 @@ function Invoke-Setup {
        先做前提检查，再按「DNS → 路由」执行：
        apply 内部已能在被 killswitch 拦住时自动解锁，所以不必显式先 unlock。 #>
     $ts = Get-TailscaleState
-    if ($ts.Running -and -not $ts.ExitNodeOn) {
+    if (-not $ts.Running) {
+        # Tailscale 没跑时还继续，就会把网卡 DNS 改掉、NRPT 写进去，用户却在修 Tailscale。
+        Write-Log 'Tailscale 没有在运行，或读不到它的状态；setup 已中止（未改动任何配置）。' 'ERROR'
+        Write-Log '  先确认：tailscale status；服务没起就 Start-Service Tailscale。' 'ERROR'
+        throw 'Tailscale 未运行，setup 已中止。'
+    }
+    if (-not $ts.ExitNodeOn) {
         Write-Log '当前没有启用 exit node，分流没有意义（国内本来就走本地）。' 'ERROR'
         Write-Log '  先 tailscale up --exit-node=<节点>，再跑 setup。' 'ERROR'
         throw '没有启用 exit node，setup 已中止（未改动任何配置）。'

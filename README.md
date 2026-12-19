@@ -179,8 +179,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `watch`                        | 是     | 常驻：网卡 / 网关 /exit node / 清单变化时自动重算（`-IntervalSeconds` 默认 30） |
 | `unlock`                       | 是     | 结束 `tailscaled.exe /firewall` 子进程，临时关掉 killswitch，并自检是否成功   |
 | `lock`                         | 是     | 重启 Tailscale 服务，恢复 killswitch                               |
-| `dns-domestic`                 | 是     | 关闭 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS             |
-| `dns-restore`                  | 是     | 回滚上一行                                                       |
+| `dns-domestic`                 | 是     | 先备份原状态，再关 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS      |
+| `dns-restore`                  | 是     | 按备份还原（网卡 DNS 与 `accept-dns` 的原值）；没有备份文件时退回重置为 DHCP |
 | `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`）         |
 
 通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
@@ -368,7 +368,7 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 路由 72/47 → 4360/1874（72+4288 / 47+1827）。
 
-**顺带记一个已知慢点**：`dns-domestic` 里做 MagicDNS 自检那一步实测要 **51 秒**（`Resolve-DnsName -QuickTimeout` 在 `accept-dns=false` 之后对 `100.100.100.100` 的响应等待过长）。所以 `setup` 整体约 1 分钟，主要卡在这里，不是路由慢（路由只要 0.4~0.6 秒）。
+**速度实测**：`setup` 约 **12 秒**，单跑 `dns-domestic` 约 **9 秒**（路由写入只要 0.4~0.6 秒，不是瓶颈）。DNS 自检已经从 `Resolve-DnsName` 换成手搓 UDP 直问——前者在 `accept-dns=false` 之后对 `100.100.100.100` 单次要 4.6~6.7 秒，后者只要 66~80ms。剩下的大头是 Windows 自己重配网卡 DNS（`Set-DnsClientServerAddress`），实测在 1~21 秒之间波动、取决于 DNSCache 当时的服务状态，这一项脚本绕不开。
 
 ## 十一、验证状态（诚实版）
 
