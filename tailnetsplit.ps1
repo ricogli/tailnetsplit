@@ -102,6 +102,8 @@ $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
 $script:V4File    = Join-Path $DataDir 'cn-v4.txt'
+# 微信系补充路由：国内解析微信系域名实际返回、但未被 cn-v4 覆盖的 /24（tools\update-wechat-extra.ps1 生成，可重跑刷新）
+$script:WechatExtraFile = Join-Path $DataDir 'wechat-extra-v4.txt'
 $script:V6File    = Join-Path $DataDir 'cn-v6.txt'
 # DNS 分域：这些域名后缀走国内解析器，其余交给 Tailscale 的 catch-all（经 exit node）。
 $script:CnDomainFile = Join-Path $DataDir 'cn-domains.txt'
@@ -594,7 +596,13 @@ function Get-CnPrefixes {
     param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
     $file = if ($Family -eq 'IPv4') { $script:V4File } else { $script:V6File }
     if (-not (Test-Path -LiteralPath $file)) { throw "缺少数据文件 $file，先跑 tools\update-cn-list.ps1" }
-    Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-fA-F:.]+/\d{1,3}$' }
+    $prefixes = @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-fA-F:.]+/\d{1,3}$' })
+    if ($Family -eq 'IPv4' -and (Test-Path -LiteralPath $script:WechatExtraFile)) {
+        # 微信系补充 /24 与 cn-v4 合并写入/摘除，apply/remove/verify 共用同一口径
+        $extra = @(Get-Content -LiteralPath $script:WechatExtraFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9.]+/\d{1,3}$' })
+        $prefixes = @($prefixes + $extra | Select-Object -Unique)
+    }
+    $prefixes
 }
 
 function Get-RouteTable {
@@ -663,6 +671,7 @@ function New-StateSignature {
     $h = ''
     if (Test-Path -LiteralPath $script:V4File) { $h += (Get-Item $script:V4File).LastWriteTimeUtc.Ticks }
     if (Test-Path -LiteralPath $script:V6File) { $h += (Get-Item $script:V6File).LastWriteTimeUtc.Ticks }
+    if (Test-Path -LiteralPath $script:WechatExtraFile) { $h += (Get-Item $script:WechatExtraFile).LastWriteTimeUtc.Ticks }
     $v4i = if ($V4) { $V4.IfIndex } else { 'none' }
     $v4h = if ($V4) { Format-NextHop $V4.NextHop } else { 'none' }
     $v6i = if ($V6) { $V6.IfIndex } else { 'none' }
@@ -1247,9 +1256,50 @@ function Invoke-Verify {
         Write-Host '  两个探针都超时 —— 通常是本机没网或网关不通，与 killswitch 无关。' -ForegroundColor Yellow
     }
 
-    # ---- 4. 结论 ----
+
+    # ---- 4. 微信专项断言 ----
+    # 目标：公众号/视频号/抓网页不被风控 —— 微信系域名解析出的每个 IP 都必须走物理网卡（国内家宽）。
+    # DNS 答案会轮换（实测同一域名十分钟内答案集变化），单次采样会假阴性，所以多轮采样取并集判。
     Write-Host ''
-    Write-Host '== 4. 结论 ==' -ForegroundColor Cyan
+    Write-Host '== 4. 微信专项断言（3 轮采样并集：解析 IP 必须走物理网卡）==' -ForegroundColor Cyan
+    $wxDomains = @('mp.weixin.qq.com', 'weixin.qq.com', 'res.wx.qq.com', 'channels.weixin.qq.com',
+                   'ima.qq.com', 'servicewechat.com', 'wechat.com')
+    $wxFail = @()
+    foreach ($d in $wxDomains) {
+        $ips = @{}
+        foreach ($round in 1..3) {
+            foreach ($rec in @(Resolve-DnsName -Name $d -Type A -DnsOnly -ErrorAction SilentlyContinue)) {
+                if ($rec.IPAddress -match '^\d+\.\d+\.\d+\.\d+$' -and $rec.IPAddress -ne '0.0.0.1') { $ips[$rec.IPAddress] = $true }
+            }
+            if ($round -lt 3) { Start-Sleep -Milliseconds 300 }
+        }
+        $direct = 0
+        foreach ($ip in $ips.Keys) {
+            $ifIdx = -1
+            if ($api) {
+                $br = $api::BestRouteFor($ip)
+                if ($br) { $ifIdx = [int]($br.Split('|')[0]) }
+            } else {
+                $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($r) { $ifIdx = [int]$r.InterfaceIndex }
+            }
+            $alias = $names[$ifIdx]
+            if ($ifIdx -ge 0 -and $alias -notmatch 'Tailscale') { $direct++ }
+            else { $wxFail += ('{0} -> {1}（接口 {2}）' -f $d, $ip, $(if ($alias) { $alias } else { $ifIdx })) }
+        }
+        $color = if ($ips.Count -eq 0) { 'Yellow' } elseif ($direct -eq $ips.Count) { 'Green' } else { 'Red' }
+        Write-Host ("  {0} 解析 {1} 个 IP，国内直连 {2}，走 Tailscale {3}" -f (Format-Cell $d 28), $ips.Count, $direct, ($ips.Count - $direct)) -ForegroundColor $color
+    }
+    if ($wxFail.Count -gt 0) {
+        Write-Host '  微信断言 ❌ 以下解析 IP 没走国内直连（先跑 tools\update-wechat-extra.ps1 刷新补充清单，再 apply）：' -ForegroundColor Red
+        foreach ($f in $wxFail) { Write-Host ("    {0}" -f $f) -ForegroundColor Red }
+    } else {
+        Write-Host '  微信断言 ✅ 微信系域名解析 IP 全部走国内直连' -ForegroundColor Green
+    }
+
+    # ---- 5. 结论 ----
+    Write-Host ''
+    Write-Host '== 5. 结论 ==' -ForegroundColor Cyan
     $table = Get-RouteTable IPv4
     $cn = @(Get-CnPrefixes IPv4)
     $okCnt = @($cn | Where-Object {

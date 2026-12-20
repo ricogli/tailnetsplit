@@ -40,6 +40,13 @@ xueqiu.com
 weibo.com
 qq.com
 tencent.com
+# 微信系（2026-12-20 补：公众号/视频号/抓网页防风控，解析与出口都须国内直连；
+# qq.com 后缀已覆盖 mp.weixin.qq.com / weixin.qq.com / channels.weixin.qq.com / ima.qq.com / res.wx.qq.com）
+wechat.com
+servicewechat.com
+weixin.com
+gtimg.com
+# gtimg.com：微信公众号文章图片 CDN（mmbiz.qpic.cn 等图片引用走腾讯图片域），随微信系一并保国内解析
 douyin.com
 kuaishou.com
 bilibili.com
