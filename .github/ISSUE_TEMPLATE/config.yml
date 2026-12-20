@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 先读 README
+    url: https://github.com/ricogli/tailnetsplit/blob/main/README.md
+    about: 原理、实测数据、DNS 取舍、排错都在里面。特别是「路由写了但不生效」和「普通权限查不到计划任务」两条

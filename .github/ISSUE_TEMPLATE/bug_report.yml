@@ -1,0 +1,66 @@
+name: 问题反馈
+description: 分流不生效、路由没写进去、verify 结果不对
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先跑这两条，把输出贴到下面：
+
+        ```
+        pwsh -File .\tailnetsplit.ps1 status
+        pwsh -File .\tailnetsplit.ps1 verify
+        ```
+
+        **贴之前请删掉**：公网 IP、tailnet 名（`xxx.ts.net`）、内网网段。
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 哪一步没按预期走？期望是什么，实际是什么？
+      placeholder: 例：apply 说已写 6115 条，但访问 baidu.com 还是走 exit node，verify 显示国内出口仍是海外 IP
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: status / verify 输出
+      description: 直接粘贴，已脱敏
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      description: Windows 版本 / PowerShell 版本 / Tailscale 版本
+      placeholder: Win11 24H2 / pwsh 7.6.4 / tailscale 1.106.6
+    validations:
+      required: true
+
+  - type: dropdown
+    id: killswitch
+    attributes:
+      label: killswitch 怎么处理的
+      description: 决定问题出在补丁、解锁还是路由本身
+      options:
+        - 已编译并应用 patches/ 里的补丁
+        - 用 -Action unlock 临时关掉
+        - 都没做，直接跑的 apply
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: admin
+    attributes:
+      label: 运行方式
+      options:
+        - 普通终端跑的（脚本自己提权）
+        - 管理员终端直接跑的
+    validations:
+      required: true

@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.ps1'
+      - 'lib/**.cs'
+      - 'data/**'
+      - '.github/workflows/**'
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: 语法 + 静态检查
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 用 Windows PowerShell 5.1 解析：脚本声明了 #Requires -Version 5.1，
+      # 这一步能抓出只在 PS7 才有的语法（三元 ? :、??、?. 等）。
+      - name: 语法解析（PS 5.1 兼容性）
+        shell: powershell
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\tailnetsplit.ps1", [ref]$null, [ref]$errs)
+          if ($errs.Count) {
+            $errs | ForEach-Object { Write-Host "L$($_.Extent.StartLineNumber): $($_.Message)" }
+            exit 1
+          }
+          Write-Host "语法 OK（PS 5.1 可解析）"
+
+      # 只卡 Error。warning 里大量是主角色的 Write-Host 上色和有意静默的 catch，
+      # 属 CLI 工具的正常写法，卡了只会制造噪音。
+      - name: PSScriptAnalyzer（仅 Error）
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $r = @(Invoke-ScriptAnalyzer -Path .\tailnetsplit.ps1 -Severity Error)
+          if ($r.Count) {
+            $r | ForEach-Object { Write-Host "L$($_.Line): [$($_.RuleName)] $($_.Message)" }
+            exit 1
+          }
+          Write-Host "0 Error"
+
+      - name: 数据清单不为空
+        shell: pwsh
+        run: |
+          foreach ($f in 'data/cn-v4.txt','data/cn-v6.txt','data/cn-domains.txt') {
+            $n = @(Get-Content $f | Where-Object { $_.Trim() -and $_ -notmatch '^\s*#' }).Count
+            Write-Host "$f -> $n 条"
+            if ($n -lt 100) { Write-Host "清单异常（少于 100 条），可能被误改"; exit 1 }
+          }
