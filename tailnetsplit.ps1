@@ -703,7 +703,7 @@ function Invoke-Apply {
         $cnRuleCount = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') }).Count
         if ($cnRuleCount -eq 0) {
-            Write-Log '提示：还没做国内域名 DNS 分域，国内站点可能被解析到海外边缘 —— 路由对了站点仍走 exit node。用 dns-domestic（或 setup）一并分流。' 'WARN'
+            Write-Log '提示：国内域名未单独分域，会解析到海外边缘、站点仍经 exit node 访问（较慢）。这是默认取舍；需要国内解析时显式跑 dns-domestic（223.5.5.5 单点风险见 README 第五节）。' 'WARN'
         }
     }
 
@@ -1040,7 +1040,7 @@ function Show-Status {
     } elseif ($cnRuleCount -gt 0) {
         "接管中；国内域名已分域（{0} 条 NRPT）" -f $cnRuleCount
     } else {
-        '接管中（国内域名会解析到海外边缘，尚未分域）'
+        '接管中（国内域名解析到海外边缘，未分域 —— 默认取舍）'
     }
     Write-Host ("  tailscale DNS  : {0}" -f $dnsDesc)
 
@@ -1501,6 +1501,19 @@ function Invoke-DnsDomestic {
 
     Write-Log ("上行 {0}；国内域名后缀 {1} 条；国内 DNS {2}" -f $v4.Alias, $domains.Count, $domDns)
 
+    # 防呆：写之前先确认国内 DNS 真的可达。
+    # NRPT 匹配后不会回退默认 DNS；实测黑洞状态下单次查询要 16.6 秒才失败
+    #（state/probe-nrpt-timeout.log），一旦写进去，这 {0} 个后缀等于被整个关掉。
+    if (-not $DryRun) {
+        $t0 = Get-Date
+        $reachable = Test-DnsUdp -Server $domDns -Name 'www.baidu.com' -TimeoutMs 2000
+        $pms = [int]((Get-Date) - $t0).TotalMilliseconds
+        if (-not $reachable) {
+            throw ("国内 DNS {0} 在 {1} ms 内没有响应，已拒绝写入 NRPT：命中的国内域名会卡十几秒才失败，且不会回退默认 DNS。请先确认网络，或用 -DnsServers 指定可达的解析器。" -f $domDns, $pms)
+        }
+        Write-Log ("国内 DNS 预检通过：{0} 在 {1} ms 内响应。" -f $domDns, $pms)
+    }
+
     if ($DryRun) {
         Write-Log '[dry-run] 保持 Tailscale 接管 DNS（海外域名继续经 exit node 解析）'
         Write-Log ("[dry-run] 重建 {0} 条 NRPT 规则：国内后缀 -> {1}" -f $domains.Count, $domDns)
@@ -1641,7 +1654,10 @@ function Invoke-DnsRestore {
 
 function Invoke-Setup {
     <# 一条命令走完分流配置，替用户记住顺序。
-       先做前提检查，再按「DNS → 路由」执行：
+       先做前提检查，再写路由。
+       DNS 分域默认不做：国内域名照常交给 Tailscale 的 catch-all（多数会解析到海外边缘），
+       避免把一批后缀绑死在 223.5.5.5 这个单点上（它不可达时单次查询要 16.6 秒且不回退）。
+       需要国内解析时显式跑 dns-domestic。
        apply 内部已能在被 killswitch 拦住时自动解锁，所以不必显式先 unlock。 #>
     $ts = Get-TailscaleState
     if (-not $ts.Running) {
@@ -1657,13 +1673,12 @@ function Invoke-Setup {
     }
 
     if ($DryRun) {
-        Write-Log '[dry-run] 将执行 dns-domestic（按 cn-domains.txt 加国内域名 NRPT，其余仍走 Tailscale）'
         Write-Log '[dry-run] 将执行 apply（写 6115 条国内路由；killswitch 在拦会先自动解锁）'
+        Write-Log '[dry-run] DNS 不做分域：国内域名会解析到海外边缘（默认取舍；需要时显式跑 dns-domestic）'
         return
     }
 
-    Write-Log '=== setup：DNS 分流 → 写路由（killswitch 会自动处理）==='
-    Invoke-DnsDomestic
+    Write-Log '=== setup：写路由（killswitch 会自动处理；DNS 分域默认不做）==='
     Invoke-Apply
 
     Write-Log ''
