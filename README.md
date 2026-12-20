@@ -182,9 +182,9 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `lock`                         | 是     | 重启 Tailscale 服务，恢复 killswitch                               |
 | `dns-domestic`                 | 是     | ⚠ 可选：按 `data/cn-domains.txt` 给国内域名后缀加 NRPT（走国内解析器）。写入前预检 `223.5.5.5`，不通即拒绝。**有单点风险，见第五节** |
 | `dns-restore`                  | 是     | 删掉这些 NRPT 规则，回到全部走 Tailscale。网卡 DNS 与 `accept-dns` 全程不动 |
-| `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`）         |
+| `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`，并自动锁定当前上行网卡）         |
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 

@@ -1290,10 +1290,18 @@ function Invoke-TaskInstall {
     # 必须带 -AutoUnlock：没打补丁的机器上，重启后 killswitch 会跟着 exit node 回来，
     # 此时 watch 里的 apply 会被 killswitch 检查拒绝，自动分流永远恢复不了。
     # 打了补丁的机器不会进入 blocked 状态，这段逻辑自然不触发。
-    # 另外把 -UplinkAlias / -LegacyNetsh 一并透传：SYSTEM 下启动时环境与当前会话不同，
-    # 多网卡机器若不指定，Get-Uplink 可能选到别的网卡。
+    # 上行网卡：显式指定优先；没指定就固化「此刻自动探测到的那块」。
+    # 为什么要固化：任务是 SYSTEM 身份在开机时拉起，环境跟当前用户会话不同，
+    # 多网卡机器上 Get-Uplink 可能挑到另一块（比如没插线的那块先被枚举）。
+    # 与其让用户去 Get-NetAdapter 里猜网卡名，不如把他当前这台机器上已经
+    # 验证可用的选择直接写死进任务参数。
     $extra = ''
-    if ($UplinkAlias) { $extra += (' -UplinkAlias "{0}"' -f $UplinkAlias) }
+    $uplinkName = $UplinkAlias
+    if (-not $uplinkName) {
+        $u = Get-Uplink IPv4
+        if ($u) { $uplinkName = $u.Alias }
+    }
+    if ($uplinkName) { $extra += (' -UplinkAlias "{0}"' -f $uplinkName) }
     if ($LegacyNetsh) { $extra += ' -LegacyNetsh' }
     $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1} -AutoUnlock{2}' -f $PSCommandPath, $IntervalSeconds, $extra)
     $trigger = New-ScheduledTaskTrigger -AtStartup
@@ -1301,6 +1309,11 @@ function Invoke-TaskInstall {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName 'TailnetSplit' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
     Write-Log ("已注册计划任务 TailnetSplit（{0} 以 SYSTEM 身份常驻 watch，带 -AutoUnlock）" -f $hostExe)
+    if ($uplinkName) {
+        Write-Log ("已锁定上行网卡：{0}（开机后 SYSTEM 环境直接用它，不再自动探测；换网卡后重跑 task-install 即可）" -f $uplinkName)
+    } else {
+        Write-Log '当前探测不到 IPv4 上行，任务未锁定网卡，开机后由 watch 自动探测。' 'WARN'
+    }
     Write-Log '原始（未打补丁）机器上，开机后若 killswitch 拦路，watch 会自己解锁；打了补丁则不会触发。'
     Write-Log ('手动看日志：Get-Content "{0}" -Tail 30' -f $script:LogFile)
 }
@@ -1722,7 +1735,7 @@ function Show-Help {
     Write-Host ''
 
     Write-Host '  【计划任务】' -ForegroundColor $c
-    Write-Host '    task-install     注册开机任务 TailnetSplit（建议带 -UplinkAlias "网卡名"）' -ForegroundColor $w
+    Write-Host '    task-install     注册开机任务 TailnetSplit（自动锁定当前上行网卡）' -ForegroundColor $w
     Write-Host '    task-remove      删除该任务' -ForegroundColor $w
     Write-Host ''
 
@@ -1732,7 +1745,7 @@ function Show-Help {
     Write-Host '    -NoProbe                verify 时跳过发 HTTP 请求那一步' -ForegroundColor $w
     Write-Host '    -IntervalSeconds 30     watch 轮询间隔（秒）' -ForegroundColor $w
     Write-Host '    -AutoUnlock             watch 发现被拦就自动解锁（task-install 自动带上）' -ForegroundColor $w
-    Write-Host '    -UplinkAlias "Wi-Fi 2"  显式指定物理上行网卡（多网卡时用）' -ForegroundColor $w
+    Write-Host '    -UplinkAlias "Wi-Fi 2"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定）' -ForegroundColor $w
     Write-Host '    -DnsServers 223.5.5.5   换国内解析器（逗号分隔）' -ForegroundColor $w
     Write-Host '    -LegacyNetsh            路由读写退回 netsh（慢 10~30 倍，仅排查用）' -ForegroundColor $w
     Write-Host '    -RestoreTailscale       off / panic 时顺带重启 Tailscale' -ForegroundColor $w
