@@ -703,7 +703,7 @@ function Invoke-Apply {
         $cnRuleCount = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') }).Count
         if ($cnRuleCount -eq 0) {
-            Write-Log '提示：国内域名未单独分域，会解析到海外边缘、站点仍经 exit node 访问（较慢）。这是默认取舍；需要国内解析时显式跑 dns-domestic（223.5.5.5 单点风险见 README 第五节）。' 'WARN'
+            Write-Log '提示：国内域名未单独分域，会解析到海外边缘、站点仍经 exit node 访问（较慢）。这是默认取舍；需要国内解析时显式跑 dns-domestic（223.5.5.5 单点风险见 README 第五节）。' 'INFO'
         }
     }
 
