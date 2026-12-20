@@ -1,0 +1,25 @@
+﻿# 微信系域名清单：公众号文章 / 消息长连接 / 图片视频 CDN / 小程序资源
+# 用途：tools\update-wechat-extra.ps1 生成补充路清单；tailnetsplit.ps1 verify 做微信断言。
+# 只收「微信客户端与公众号网页真正会连」的域，别把整个腾讯系塞进来。
+# 消息长连接（微信登录后一直挂着的那几条）
+long.weixin.qq.com
+short.weixin.qq.com
+szlong.weixin.qq.com
+szshort.weixin.qq.com
+dns.weixin.qq.com
+# 公众号文章页与内嵌资源
+mp.weixin.qq.com
+weixin.qq.com
+res.wx.qq.com
+servicewechat.com
+wechat.com
+# 视频号
+channels.weixin.qq.com
+# 图片 / 头像 CDN
+mmbiz.qpic.cn
+mmbiz.qlogo.cn
+wx.qlogo.cn
+gtimg.com
+# 小程序 / 其它
+ima.qq.com
+wxapp.tc.qq.com

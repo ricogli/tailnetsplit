@@ -102,8 +102,11 @@ $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
 $script:V4File    = Join-Path $DataDir 'cn-v4.txt'
-# 微信系补充路由：国内解析微信系域名实际返回、但未被 cn-v4 覆盖的 /24（tools\update-wechat-extra.ps1 生成，可重跑刷新）
+# 微信系补充路由：国内解析微信系域名实际返回、但未被 cn-v4 / cn-v6 覆盖的 /24 与 /64
+# （tools\update-wechat-extra.ps1 生成，可重跑刷新。这是快照 —— 微信会换 IP，清单会过期）
 $script:WechatExtraFile = Join-Path $DataDir 'wechat-extra-v4.txt'
+$script:WechatExtraV6File = Join-Path $DataDir 'wechat-extra-v6.txt'
+$script:WechatDomainFile = Join-Path $DataDir 'wechat-domains.txt'
 $script:V6File    = Join-Path $DataDir 'cn-v6.txt'
 # DNS 分域：这些域名后缀走国内解析器，其余交给 Tailscale 的 catch-all（经 exit node）。
 $script:CnDomainFile = Join-Path $DataDir 'cn-domains.txt'
@@ -459,8 +462,9 @@ function Get-PublicEgress {
     param([ValidateSet('Domestic', 'Foreign')][string]$Kind, [int]$TimeoutMs = 4000)
 
     $uris = if ($Kind -eq 'Domestic') {
-        # 先 https（更稳），ip.3322.net 作备份；两个都是国内 IP
-        @('https://myip.ipip.net', 'http://ip.3322.net')
+        # ip.3322.net 放前面：myip.ipip.net 走 CDN，实测会解析到境外节点（139.162.x），
+        # 那样这个「国内」探针其实是从 exit node 出去的，结论会误导。
+        @('http://ip.3322.net', 'https://myip.ipip.net')
     } else {
         @('https://api.ipify.org', 'https://ifconfig.me/ip')
     }
@@ -592,16 +596,23 @@ function Get-RouteApi {
     $script:RouteApi
 }
 
+function Get-WechatExtra {
+    <# 微信系补充网段（不含 cn-v4 / cn-v6）。文件缺失时返回空数组，由调用方决定怎么提示。 #>
+    param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    $file = if ($Family -eq 'IPv4') { $script:WechatExtraFile } else { $script:WechatExtraV6File }
+    if (-not (Test-Path -LiteralPath $file)) { return @() }
+    $pat = if ($Family -eq 'IPv4') { '^[0-9.]+/\d{1,3}$' } else { '^[0-9a-fA-F:.]+/\d{1,3}$' }
+    @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $pat } | Select-Object -Unique)
+}
+
 function Get-CnPrefixes {
     param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
     $file = if ($Family -eq 'IPv4') { $script:V4File } else { $script:V6File }
     if (-not (Test-Path -LiteralPath $file)) { throw "缺少数据文件 $file，先跑 tools\update-cn-list.ps1" }
     $prefixes = @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-fA-F:.]+/\d{1,3}$' })
-    if ($Family -eq 'IPv4' -and (Test-Path -LiteralPath $script:WechatExtraFile)) {
-        # 微信系补充 /24 与 cn-v4 合并写入/摘除，apply/remove/verify 共用同一口径
-        $extra = @(Get-Content -LiteralPath $script:WechatExtraFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9.]+/\d{1,3}$' })
-        $prefixes = @($prefixes + $extra | Select-Object -Unique)
-    }
+    # 微信系补充网段与 cn-v4 / cn-v6 合并写入、合并摘除：apply / remove / verify 共用同一口径
+    $extra = @(Get-WechatExtra $Family)
+    if ($extra.Count -gt 0) { $prefixes = @($prefixes + $extra | Select-Object -Unique) }
     $prefixes
 }
 
@@ -889,6 +900,10 @@ function Invoke-Apply {
         verified6  = $ok6
         killswitch = ($ks.Count -gt 0)
         mode       = $(if ($api) { 'api' } else { 'netsh' })
+        # 记下本次写入的微信系补充网段：清单日后刷新变小（甚至被清空）时，
+        # remove 仍要能按旧记录把这些路由摘干净，否则会静默留在表里、off 也摘不掉。
+        extra4     = @(Get-WechatExtra IPv4)
+        extra6     = @(Get-WechatExtra IPv6)
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:StateFile -Encoding utf8
 }
 
@@ -934,6 +949,12 @@ function Invoke-Remove {
     $api = Get-RouteApi
     $all4 = @(Get-CnPrefixes IPv4)
     $all6 = @(Get-CnPrefixes IPv6)
+    # 微信系补充清单是会刷新的快照：当初写进去的网段可能已不在当前清单里。
+    # 按 state.json 的记录补回来一起删，否则 off 之后这些路由会静默留在表里。
+    if ($state) {
+        if ($state.extra4) { $all4 = @($all4 + @($state.extra4) | Select-Object -Unique) }
+        if ($state.extra6) { $all6 = @($all6 + @($state.extra6) | Select-Object -Unique) }
+    }
 
     if ($api) {
         # 按「候选上行的 (接口, 下一跳)」逐个精确删：每次一次快照 + 一批删除，全量也就零点几秒
@@ -1258,23 +1279,76 @@ function Invoke-Verify {
 
 
     # ---- 4. 微信专项断言 ----
-    # 目标：公众号/视频号/抓网页不被风控 —— 微信系域名解析出的每个 IP 都必须走物理网卡（国内家宽）。
-    # DNS 答案会轮换（实测同一域名十分钟内答案集变化），单次采样会假阴性，所以多轮采样取并集判。
+    # 判据分两层，主判据是「微信进程真实建立的连接」，不是 DNS 解析结果：
+    # 微信自带 HTTPDNS / 会缓存 IP，系统 DNS 给出什么，并不等于它实际连什么。
+    # 这一节要是拿 DNS 答案下结论，就可能「断言全绿但消息照样绕国外」。
     Write-Host ''
-    Write-Host '== 4. 微信专项断言（3 轮采样并集：解析 IP 必须走物理网卡）==' -ForegroundColor Cyan
-    $wxDomains = @('mp.weixin.qq.com', 'weixin.qq.com', 'res.wx.qq.com', 'channels.weixin.qq.com',
-                   'ima.qq.com', 'servicewechat.com', 'wechat.com')
-    $wxFail = @()
-    foreach ($d in $wxDomains) {
-        $ips = @{}
-        foreach ($round in 1..3) {
-            foreach ($rec in @(Resolve-DnsName -Name $d -Type A -DnsOnly -ErrorAction SilentlyContinue)) {
-                if ($rec.IPAddress -match '^\d+\.\d+\.\d+\.\d+$' -and $rec.IPAddress -ne '0.0.0.1') { $ips[$rec.IPAddress] = $true }
+    Write-Host '== 4. 微信专项断言（实际连接为准，DNS 覆盖为辅）==' -ForegroundColor Cyan
+
+    $ex4 = @(Get-WechatExtra IPv4)
+    $ex6 = @(Get-WechatExtra IPv6)
+    $exEmpty = ($ex4.Count -eq 0 -and $ex6.Count -eq 0)
+    Write-Host ("  补充清单   IPv4 {0} 条 / IPv6 {1} 条" -f $ex4.Count, $ex6.Count) -ForegroundColor $(if ($exEmpty) { 'Yellow' } else { 'DarkGray' })
+    if ($exEmpty) {
+        Write-Host '             空清单 = 微信系没有任何网段被单独拉直。跑 tools\update-wechat-extra.ps1 生成，再 apply 写入。' -ForegroundColor Yellow
+    }
+
+    # 4.1 实际连接（地面真值）
+    $wxProc = @(Get-Process -Name 'Weixin', 'WeChat', 'WeChatAppEx', 'WeChatApp' -ErrorAction SilentlyContinue)
+    if ($wxProc.Count -eq 0) {
+        Write-Host '  实际连接   微信未运行，跳过（启动并登录微信后再跑 verify 才有意义）' -ForegroundColor DarkGray
+    } else {
+        $wxPid = @{}
+        foreach ($p in $wxProc) { $wxPid[[int]$p.Id] = $p.ProcessName }
+        # IPv4 / IPv6 一起看：只查 IPv4 会漏掉走隧道的 IPv6 长连接（实测微信有两条）
+        $wxConn = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
+            Where-Object { $wxPid.ContainsKey([int]$_.OwningProcess) -and $_.RemoteAddress -notmatch '^(127\.|::1$|0\.0\.0\.0|::$)' })
+        $uniq = @{}
+        foreach ($c in $wxConn) { $uniq[$c.RemoteAddress] = [int]$c.OwningProcess }
+        if ($uniq.Count -eq 0) {
+            Write-Host ("  实际连接   微信在跑（{0} 个进程）但当前没有已建立的连接，无法判定" -f $wxProc.Count) -ForegroundColor Yellow
+        } else {
+            $onPhy = 0
+            $offPhy = @()
+            foreach ($addr in ($uniq.Keys | Sort-Object)) {
+                $ifIdx = -1
+                if ($api) {
+                    $br = $api::BestRouteFor($addr)
+                    if ($br) { $ifIdx = [int]($br.Split('|')[0]) }
+                } else {
+                    $r = Find-NetRoute -RemoteIPAddress $addr -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($r) { $ifIdx = [int]$r.InterfaceIndex }
+                }
+                $alias = if ($names[$ifIdx]) { $names[$ifIdx] } else { 'if {0}' -f $ifIdx }
+                $isTs = [bool]($alias -match 'Tailscale')
+                if ($isTs) { $offPhy += ('{0} -> {1}（{2}）' -f $wxPid[$uniq[$addr]], $addr, $alias) } else { $onPhy++ }
             }
-            if ($round -lt 3) { Start-Sleep -Milliseconds 300 }
+            Write-Host ("  实际连接   {0} 个进程 / {1} 条连接（去重 {2} 个对端）：走物理 {3}，走 Tailscale {4}" -f `
+                $wxProc.Count, $wxConn.Count, $uniq.Count, $onPhy, $offPhy.Count) `
+                -ForegroundColor $(if ($offPhy.Count -eq 0) { 'Green' } elseif ($onPhy -eq 0) { 'Red' } else { 'Yellow' })
+            if ($offPhy.Count -gt 0) {
+                foreach ($f in $offPhy) { Write-Host ("    {0}" -f $f) -ForegroundColor Red }
+                Write-Host '    ↑ 这些对端没走国内。微信会按自己的 HTTPDNS / 缓存 IP 选路，清单里没有就重跑生成器再 apply。' -ForegroundColor Yellow
+                Write-Host '      若刷新清单后仍不消，说明微信连的是清单外的地址 —— 抓取期间关 exit node 是唯一确定的做法。' -ForegroundColor Yellow
+            }
         }
-        $direct = 0
-        foreach ($ip in $ips.Keys) {
+    }
+
+    # 4.2 DNS 覆盖（辅助：只说明「解析出来的地址有没有被拉直」，不单独下结论）
+    if (Test-Path -LiteralPath $script:WechatDomainFile) {
+        $wxDomains = @(Get-Content -LiteralPath $script:WechatDomainFile |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -notmatch '^#' })
+        $resolved = @{}
+        foreach ($d in $wxDomains) {
+            foreach ($t in @('A', 'AAAA')) {
+                foreach ($rec in @(Resolve-DnsName -Name $d -Type $t -DnsOnly -ErrorAction SilentlyContinue)) {
+                    if ($rec.IPAddress -match '^\d+\.\d+\.\d+\.\d+$' -or $rec.IPAddress -match ':') { $resolved[$rec.IPAddress] = $d }
+                }
+            }
+        }
+        $dnsPhy = 0
+        $dnsOff = @()
+        foreach ($ip in $resolved.Keys) {
             $ifIdx = -1
             if ($api) {
                 $br = $api::BestRouteFor($ip)
@@ -1283,18 +1357,14 @@ function Invoke-Verify {
                 $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($r) { $ifIdx = [int]$r.InterfaceIndex }
             }
-            $alias = $names[$ifIdx]
-            if ($ifIdx -ge 0 -and $alias -notmatch 'Tailscale') { $direct++ }
-            else { $wxFail += ('{0} -> {1}（接口 {2}）' -f $d, $ip, $(if ($alias) { $alias } else { $ifIdx })) }
+            if ($ifIdx -ge 0 -and -not ($names[$ifIdx] -match 'Tailscale')) { $dnsPhy++ } else { $dnsOff += ('{0}（{1}）' -f $ip, $resolved[$ip]) }
         }
-        $color = if ($ips.Count -eq 0) { 'Yellow' } elseif ($direct -eq $ips.Count) { 'Green' } else { 'Red' }
-        Write-Host ("  {0} 解析 {1} 个 IP，国内直连 {2}，走 Tailscale {3}" -f (Format-Cell $d 28), $ips.Count, $direct, ($ips.Count - $direct)) -ForegroundColor $color
-    }
-    if ($wxFail.Count -gt 0) {
-        Write-Host '  微信断言 ❌ 以下解析 IP 没走国内直连（先跑 tools\update-wechat-extra.ps1 刷新补充清单，再 apply）：' -ForegroundColor Red
-        foreach ($f in $wxFail) { Write-Host ("    {0}" -f $f) -ForegroundColor Red }
-    } else {
-        Write-Host '  微信断言 ✅ 微信系域名解析 IP 全部走国内直连' -ForegroundColor Green
+        Write-Host ("  解析覆盖   {0} 个域名 → {1} 个地址：走物理 {2}，走 Tailscale {3}" -f `
+            $wxDomains.Count, $resolved.Count, $dnsPhy, $dnsOff.Count) `
+            -ForegroundColor $(if ($dnsOff.Count -eq 0) { 'Green' } else { 'DarkYellow' })
+        if ($dnsOff.Count -gt 0 -and $dnsOff.Count -le 10) {
+            foreach ($x in ($dnsOff | Sort-Object)) { Write-Host ("    {0}" -f $x) -ForegroundColor DarkYellow }
+        }
     }
 
     # ---- 5. 结论 ----
@@ -1331,9 +1401,33 @@ function Invoke-Verify {
             Write-Host '  判定    ⚠ 国内路由一条都没写 —— 现在所有流量（含国内）都从 exit node 出去，所以两个方向 IP 相同' -ForegroundColor Yellow
             Write-Host '          先 apply 做分流，再回来看这一行。' -ForegroundColor Yellow
         } elseif ($dom.Ip -eq $overseas.Ip) {
-            Write-Host '  判定    ⚠ 路由已写但两个方向出口 IP 相同：exit node 没真正接管默认路由，或它与家宽是同一条出口线路' -ForegroundColor Yellow
-            Write-Host '          也可能是 DNS 把国内查询域名解析到了海外节点，于是这个「国内」请求其实也走了海外。' -ForegroundColor Yellow
-            Write-Host '          查询用的是域名，所以 DNS 也参与决定出口 —— 若是这种情况，先跑 dns-domestic 再看。' -ForegroundColor Yellow
+            # 先判「这个国内探针本身有没有走国内」。探针打的是域名，域名解析到境外地址时
+            # 这次对比就是无效的 —— 别把 DNS 问题说成 exit node 没接管（实测 myip.ipip.net
+            # 会解析到境外 Linode 节点，于是「国内」请求其实是从 exit node 出去的）。
+            $probeHost = ''
+            try { $probeHost = ([Uri]$dom.Via).Host } catch { }
+            $probeIp = ''
+            $probeIf = -1
+            if ($probeHost) {
+                $pa = @([System.Net.Dns]::GetHostAddresses($probeHost) | Where-Object { $_.AddressFamily -eq 'InterNetwork' })
+                if ($pa.Count -gt 0) {
+                    $probeIp = $pa[0].ToString()
+                    if ($api) {
+                        $br = $api::BestRouteFor($probeIp)
+                        if ($br) { $probeIf = [int]($br.Split('|')[0]) }
+                    } else {
+                        $r = Find-NetRoute -RemoteIPAddress $probeIp -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($r) { $probeIf = [int]$r.InterfaceIndex }
+                    }
+                }
+            }
+            if ($probeIf -ge 0 -and ($names[$probeIf] -match 'Tailscale')) {
+                Write-Host ("  判定    ⚠ 本次「国内」探针无效：{0} 解析到 {1}，这个地址不在国内路由内，请求本身走了 exit node" -f $probeHost, $probeIp) -ForegroundColor Yellow
+                Write-Host '          不是 exit node 没接管 —— 别按那句改。看第 3 节「物理链路自检」，那里是纯 IP 直连、不经 DNS。' -ForegroundColor Yellow
+                Write-Host '          想让这类域名也直连：把域名加进 data\cn-domains.txt，或开 dns-domestic（223.5.5.5 单点风险见 README）。' -ForegroundColor Yellow
+            } else {
+                Write-Host '  判定    ⚠ 路由已写但两个方向出口 IP 相同：exit node 没真正接管默认路由，或它与家宽是同一条出口线路' -ForegroundColor Yellow
+            }
         } else {
             Write-Host '  判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开' -ForegroundColor Green
         }
