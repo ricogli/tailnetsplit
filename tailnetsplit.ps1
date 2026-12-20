@@ -46,7 +46,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('status', 'apply', 'remove', 'watch', 'verify', 'log', 'on', 'off', 'panic',
-                 'unlock', 'lock', 'dns-domestic', 'dns-restore', 'task-install', 'task-remove', 'setup')]
+                 'unlock', 'lock', 'dns-domestic', 'dns-restore', 'task-install', 'task-remove', 'setup', 'help')]
     [string]$Action = 'status',
 
     # 只打印计划，不修改系统
@@ -1686,9 +1686,71 @@ function Invoke-Setup {
     Write-Log '下一步：verify 看两个方向的实际公网 IP；要开机自启再跑 task-install。'
 }
 
+# ---------------------------------------------------------------- 帮助
+
+function Show-Help {
+    <# 面向第一次用的人：先给最常用三条，再按用途列全，最后是三个坑。
+       刻意不用表格对齐 —— 中文在终端里宽度不定，空格对齐反而更乱。 #>
+    $c = 'Cyan'; $w = 'White'; $g = 'Green'; $y = 'Yellow'
+
+    Write-Host ''
+    Write-Host '  tailnetsplit' -ForegroundColor $g
+    Write-Host '  中国大陆目的地绕过 Tailscale exit node，其余流量继续走 exit node。' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【最常用】' -ForegroundColor $c
+    Write-Host '    setup            一条走完：前提检查 → 自动解锁 killswitch → 写国内路由（约 3 秒）' -ForegroundColor $w
+    Write-Host '    verify           体检：国内/海外两个方向的实际出口 IP 是否真的分开' -ForegroundColor $w
+    Write-Host '    task-install     注册开机自启（SYSTEM 常驻 watch），之后不用手动跑任何命令' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【日常】' -ForegroundColor $c
+    Write-Host '    status           当前状态（默认动作）：出口节点 / 网卡 / 路由数 / 最近告警' -ForegroundColor $w
+    Write-Host '    log -Lines 100   看日志尾部' -ForegroundColor $w
+    Write-Host '    apply            只写路由（幂等；killswitch 在拦会自动解锁）' -ForegroundColor $w
+    Write-Host '    remove           摘掉路由，回到基线' -ForegroundColor $w
+    Write-Host '    off / on         暂停 / 恢复（暂停后 watch 空转，不写任何路由）' -ForegroundColor $w
+    Write-Host '    panic            紧急：停 Tailscale 服务，瞬时回到未分流状态' -ForegroundColor $w
+    Write-Host '    unlock / lock    手动结束 killswitch 子进程 / 重启 Tailscale 让它回来' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【DNS 分域 · 可选，默认不做】' -ForegroundColor $c
+    Write-Host '    dns-domestic     给 data\cn-domains.txt（133 条）加国内域名 NRPT → 223.5.5.5' -ForegroundColor $w
+    Write-Host '                     ⚠ 单点风险：223.5.5.5 不可达时命中域名会卡 16.6 秒且不回退' -ForegroundColor $y
+    Write-Host '                     写入前会先做 UDP 预检，不通直接拒绝，一条都不写' -ForegroundColor $w
+    Write-Host '    dns-restore      删掉这些 NRPT 规则，回到全部交给 Tailscale' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【计划任务】' -ForegroundColor $c
+    Write-Host '    task-install     注册开机任务 TailnetSplit（建议带 -UplinkAlias "网卡名"）' -ForegroundColor $w
+    Write-Host '    task-remove      删除该任务' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【通用开关】' -ForegroundColor $c
+    Write-Host '    -DryRun                 只打印计划，不改系统' -ForegroundColor $w
+    Write-Host '    -Force                  明知 killswitch 在拦也硬写路由' -ForegroundColor $w
+    Write-Host '    -NoProbe                verify 时跳过发 HTTP 请求那一步' -ForegroundColor $w
+    Write-Host '    -IntervalSeconds 30     watch 轮询间隔（秒）' -ForegroundColor $w
+    Write-Host '    -AutoUnlock             watch 发现被拦就自动解锁（task-install 自动带上）' -ForegroundColor $w
+    Write-Host '    -UplinkAlias "Wi-Fi 2"  显式指定物理上行网卡（多网卡时用）' -ForegroundColor $w
+    Write-Host '    -DnsServers 223.5.5.5   换国内解析器（逗号分隔）' -ForegroundColor $w
+    Write-Host '    -LegacyNetsh            路由读写退回 netsh（慢 10~30 倍，仅排查用）' -ForegroundColor $w
+    Write-Host '    -RestoreTailscale       off / panic 时顺带重启 Tailscale' -ForegroundColor $w
+    Write-Host ''
+
+    Write-Host '  【要知道的三件事】' -ForegroundColor $c
+    Write-Host '    1. setup 不改 DNS。国内域名会解析到海外边缘、站点仍经 exit node —— 慢但能开。' -ForegroundColor $y
+    Write-Host '    2. task-install 把脚本绝对路径写进任务，移动/重命名目录会让任务失效。' -ForegroundColor $y
+    Write-Host '    3. 改系统状态的动作会自己提权（弹 UAC），不需要手动以管理员启动终端。' -ForegroundColor $y
+    Write-Host ''
+    Write-Host '  详细说明与实测数据见 README.md；单条命令的注释帮助：Get-Help .\tailnetsplit.ps1 -Full' -ForegroundColor $w
+    Write-Host ''
+}
+
 # ---------------------------------------------------------------- 入口
 
 switch ($Action) {
+    'help'     { Show-Help }
     'status'   { Show-Status }
     'verify'   { Invoke-Verify }
     'log'      { Invoke-Log }

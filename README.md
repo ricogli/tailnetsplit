@@ -95,7 +95,7 @@ pwsh -File .\tailnetsplit.ps1 verify
 pwsh -File .\tailnetsplit.ps1 task-install
 ```
 
-`setup` 内部按「前提检查 → 写路由」执行，任一步失败都会停下并说清原因。想看它打算做什么，先加 `-DryRun`：
+`setup` 内部按「前提检查 → 写路由」执行，任一步失败都会停下并说清原因。忘了命令就 `tailnetsplit.ps1 help`。想看它打算做什么，先加 `-DryRun`：
 
 ```
 pwsh -File .\tailnetsplit.ps1 setup -DryRun
@@ -166,6 +166,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 | 命令                             | 需要管理员 | 作用                                                          |
 | ------------------------------ | ----- | ----------------------------------------------------------- |
+| `help`                         | 否     | 用法总览：最常用三条、按用途分组的全部命令、通用开关、三个必须知道的坑                     |
 | `status`                       | 否     | 出口节点 / 上行网卡 /killswitch/ 已写路由数 / 清单时间 / 最近 3 条告警            |
 | `verify`                       | 否     | 四段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定      |
 | `verify -NoProbe`              | 否     | 同上，但跳过发请求那一步，只看路由命中（快）                                      |
