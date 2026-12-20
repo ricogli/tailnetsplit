@@ -2,9 +2,63 @@
 
 在 Windows 上开着 Tailscale exit node，但让**中国大陆目的地**走本地物理链路，其余流量继续走出口节点。
 
-> 所有结论都基于一台 Windows 11 测试机实测（Tailscale 1.106.6），实测方法和原始数据见「实测记录」一节。
+> 所有结论都基于一台 Windows 11 测试机实测（Tailscale 1.106.6），实测方法和原始数据见「十、实测记录」。
 
+## 前提
 
+| 要求 | 说明 |
+|---|---|
+| Windows 10 / 11 | 路由写入与 WFP 接口都是 Windows 原生 API |
+| Tailscale 已登录，且**已启用 exit node** | 没有 exit node 就没有分流的意义，`setup` 会直接拒绝执行 |
+| 管理员权限 | 写路由表、结束 killswitch 子进程都需要。脚本会自己弹 UAC |
+| PowerShell 5.1 及以上 | 系统自带的 `powershell.exe` 就行，不必装 PowerShell 7 |
+
+还有一个不算前提但必须知道的事：exit node 开着时，wireguard-windows 会拉起 **killswitch**，按出站网卡拦截非隧道流量。要么应用 `patches/` 里的补丁，要么用 `-Action unlock` 临时关掉。**只加路由、不动 killswitch，一定失败**（`WSAEACCES 10013`）。`setup` 会自动处理这一步。
+
+## 三分钟上手
+
+```powershell
+git clone https://github.com/ricogli/tailnetsplit
+cd tailnetsplit
+
+# 一条走完：检查 → 自动解锁 killswitch → 写 6115 条国内路由
+pwsh -File .\tailnetsplit.ps1 setup
+
+# 确认两个方向真的分开了
+pwsh -File .\tailnetsplit.ps1 verify
+
+# 开机自启（之后不用再手动跑任何东西）
+pwsh -File .\tailnetsplit.ps1 task-install
+```
+
+忘了命令跑 `help`；想先看它打算做什么，加 `-DryRun`。更细的步骤、三个防呆、可选的 DNS 分域，见「三、快速开始」。
+
+## 怎么确认生效
+
+`verify` 会分别从「走本地」和「走 exit node」两个方向请求公网 IP，两个不同才算成功：
+
+```
+国内出口 : 203.0.113.45      ← 你的家宽
+海外出口 : 198.51.100.7      ← exit node
+判定     : 分流生效
+```
+
+两个 IP 相同，说明国内路由没命中，回到「十二、观测与还原」逐项排查。
+
+## 出问题怎么还原
+
+| 命令 | 作用 | 快慢 |
+|---|---|---|
+| `off` | 摘掉全部国内路由，watch 转为空转 | 秒级 |
+| `panic` | 停 Tailscale 服务，瞬时回到全网直连 | 1 秒 |
+
+## 已知限制
+
+- **DNS 默认不分域**：国内域名会解析到海外边缘（例如 baidu → `103.235.46.96`），站点仍经 exit node 访问，慢但能开。可选 `dns-domestic`，代价是 `223.5.5.5` 不可达时单次查询卡 16.6 秒且不回退。
+- **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
+- **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
+
+> **读法建议**：「一～四」是结论、数据流、上手、命令表；「五、DNS」解释为什么默认不做分域；「九～十一」是限制与实测证据；「十二」是排错与还原；「十五」是性能优化过程。只想用的话，前四节加十二节够了。
 
 ***
 
