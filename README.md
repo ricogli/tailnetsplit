@@ -184,6 +184,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `dns-restore`                  | 是     | 删掉这些 NRPT 规则，回到全部走 Tailscale。网卡 DNS 与 `accept-dns` 全程不动 |
 | `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`，并自动锁定当前上行网卡）         |
 
+> **`Get-ScheduledTask` 查不到 `TailnetSplit` ≠ 没装上。** 该任务以 SYSTEM 身份运行，任务计划程序给它的安全描述符只包含 SYSTEM 与 Administrators；普通权限下 `Get-ScheduledTask` 返回空、`schtasks /query` 直接 `Access is denied`。用 `schtasks /create /ru SYSTEM` 建的对照任务表现完全一样，属系统既有行为。确认装没装看 `status`（判据是 `C:\Windows\System32\Tasks\TailnetSplit` 是否落盘），或在管理员终端打开 `taskschd.msc`。
+
 通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。

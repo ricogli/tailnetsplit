@@ -1054,7 +1054,13 @@ function Show-Status {
 
     Write-Host ''
     Write-Host '== 分流开关 ==' -ForegroundColor Cyan
-    $task = Get-ScheduledTask -TaskName 'TailnetSplit' -ErrorAction SilentlyContinue
+    # 判断「有没有装」以任务文件是否落盘为准，不能只信 Get-ScheduledTask：
+    # SYSTEM 身份的任务，任务计划程序会赋予它一个只含 SYSTEM/Administrators 的
+    # 安全描述符（TaskCache 里的 SD 值，与文件 ACL 是两套东西）。普通权限下
+    # Get-ScheduledTask 查不到、schtasks /query 直接 Access denied，任务本身却在跑。
+    $taskFile = Join-Path $env:WINDIR 'System32\Tasks\TailnetSplit'
+    $taskOnDisk = Test-Path -LiteralPath $taskFile -ErrorAction SilentlyContinue
+    $task = if ($taskOnDisk) { Get-ScheduledTask -TaskName 'TailnetSplit' -ErrorAction SilentlyContinue } else { $null }
     $pauseInfo = $null
     if (Test-Paused) { $pauseInfo = Get-Content -LiteralPath $script:PauseFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json }
     Write-Host ("  总开关         : {0}" -f $(if (Test-Paused) { 'off（已暂停，watch 空转、apply 会拒绝）' } else { 'on' })) `
@@ -1063,10 +1069,10 @@ function Show-Status {
         $pauseAt = if ($pauseInfo.at -is [datetime]) { $pauseInfo.at.ToString('yyyy-MM-dd HH:mm:ss') } else { $pauseInfo.at }
         Write-Host ("  停用时间/原因  : {0} / {1}" -f $pauseAt, $pauseInfo.reason)
     }
-    Write-Host ("  开机守护任务   : {0}" -f $(if ($task) { '已注册（TailnetSplit）' } else { '未注册 / 当前权限看不到' }))
-    if (-not $task) {
-        Write-Host '                   （管理员终端跑 Get-ScheduledTask -TaskName TailnetSplit 可确认；非管理员查 SYSTEM 任务可能被拒）' -ForegroundColor DarkGray
-    }
+    $taskDesc = if ($task) { "已注册（$($task.State)）" }
+                elseif ($taskOnDisk) { '已注册（SYSTEM 任务，普通权限看不到详情）' }
+                else { '未注册' }
+    Write-Host ("  开机守护任务   : {0}" -f $taskDesc)
     Write-Host '  一键还原       : tailnetsplit.ps1 off（摘路由）| panic（停服务，瞬时）' -ForegroundColor DarkGray
 
     Write-Host '== Tailscale ==' -ForegroundColor Cyan
@@ -1375,13 +1381,31 @@ function Invoke-TaskInstall {
         Write-Log ("注册计划任务失败：{0}" -f $_.Exception.Message) 'ERROR'
         throw
     }
-    # 只看注册返回不够：回查一次，确认任务真的落进系统
-    $chk = Get-ScheduledTask -TaskName 'TailnetSplit' -ErrorAction SilentlyContinue
-    if (-not $chk) {
-        Write-Log 'Register-ScheduledTask 没报错，但回查不到 TailnetSplit；请用管理员打开 taskschd.msc 确认。' 'ERROR'
+    # 只看注册返回不够：回查任务文件是否真的落盘
+    $chkFile = Join-Path $env:WINDIR 'System32\Tasks\TailnetSplit'
+    if (-not (Test-Path -LiteralPath $chkFile)) {
+        Write-Log 'Register-ScheduledTask 没报错，但任务文件不存在；请用管理员打开 taskschd.msc 确认。' 'ERROR'
         throw '计划任务回查失败'
     }
     Write-Log ("已注册计划任务 TailnetSplit（{0} 以 SYSTEM 身份常驻 watch，带 -AutoUnlock）" -f $hostExe)
+
+    # Register-ScheduledTask 建 SYSTEM 任务时，任务文件（System32\Tasks\TailnetSplit）的
+    # ACL 只给 SYSTEM + Administrators。普通权限下 Get-ScheduledTask / schtasks / Test-Path
+    # 一律查不到（甚至直接 Access denied），于是 status 只能报「未注册」，用户以为自己没装上。
+    # 实际任务一直在跑，纯属可见性问题。这里补一条 Authenticated Users 读权限。
+    try {
+        $taskFile = Join-Path $env:WINDIR 'System32\Tasks\TailnetSplit'
+        if (Test-Path -LiteralPath $taskFile) {
+            $acl = Get-Acl -LiteralPath $taskFile
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule('Authenticated Users', 'Read', 'Allow')
+            $acl.AddAccessRule($rule)
+            Set-Acl -LiteralPath $taskFile -AclObject $acl
+            Write-Log '已给任务文件补 Authenticated Users 读权限（否则普通用户看不到这个任务）'
+        }
+    } catch {
+        Write-Log ("补任务文件读权限失败（不影响运行，只是普通用户查不到）：{0}" -f $_.Exception.Message) 'WARN'
+    }
+
     if ($uplinkName) {
         Write-Log ("已锁定上行网卡：{0}（开机后 SYSTEM 环境直接用它，不再自动探测；换网卡后重跑 task-install 即可）" -f $uplinkName)
     } else {
@@ -1810,6 +1834,8 @@ function Show-Help {
     Write-Host '  【计划任务】' -ForegroundColor $c
     Write-Host '    task-install     注册开机任务 TailnetSplit（自动锁定当前上行网卡）' -ForegroundColor $w
     Write-Host '    task-remove      删除该任务' -ForegroundColor $w
+    Write-Host '    ※ 任务以 SYSTEM 身份运行，普通权限下 Get-ScheduledTask / schtasks 查不到它，' -ForegroundColor DarkGray
+    Write-Host '      这不是没装上。确认装没装用 status，或管理员终端看 taskschd.msc。' -ForegroundColor DarkGray
     Write-Host ''
 
     Write-Host '  【通用开关】' -ForegroundColor $c
