@@ -25,8 +25,8 @@
     log           看日志尾部，按 WARN/ERROR 上色（-Lines 控制行数，无需管理员）
     unlock        临时关掉 killswitch（结束 tailscaled 的 /firewall 子进程，需管理员）
     lock          重启 Tailscale 服务恢复 killswitch（需管理员）
-    dns-domestic  把 DNS 交回国内，MagicDNS 用 NRPT 保住（需管理员）
-    dns-restore   还原 DNS 配置（需管理员）
+    dns-domestic  按 data\cn-domains.txt 给国内域名后缀加 NRPT（走国内解析器），其余仍交给 Tailscale（需管理员）
+    dns-restore   删掉这些 NRPT 规则，回到全部走 Tailscale（需管理员）
     task-install  注册开机自启的守护计划任务（需管理员）
     task-remove   删除该计划任务（需管理员）
 
@@ -103,6 +103,9 @@ $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
 $script:V4File    = Join-Path $DataDir 'cn-v4.txt'
 $script:V6File    = Join-Path $DataDir 'cn-v6.txt'
+# DNS 分域：这些域名后缀走国内解析器，其余交给 Tailscale 的 catch-all（经 exit node）。
+$script:CnDomainFile = Join-Path $DataDir 'cn-domains.txt'
+$script:CnRulePrefix = 'TailnetSplit-CN-'
 
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
@@ -693,10 +696,15 @@ function Invoke-Apply {
         }
     }
 
-    # 防呆 2：路由写对了，但 DNS 还在 Tailscale 手里 —— 国内域名会被解析到海外边缘，
-    # 站点照样绕到 exit node 出去。这是「以为配好了其实没生效」最常见的一种。
-    if ($ts.DnsOn -and -not $Quiet) {
-        Write-Log '提示：Tailscale 仍在接管 DNS，国内域名可能被解析到海外边缘 —— 路由对了站点仍可能走 exit node。用 dns-domestic（或 setup）一并分流。' 'WARN'
+    # 防呆 2：路由写对了，但国内域名没有单独分流 —— 会被解析到海外边缘，站点照样绕到 exit node。
+    # 注意：accept-dns 保持 true 是正常状态（海外域名靠 Tailscale 的 catch-all 才干净），
+    # 所以判据不是 DnsOn，而是「有没有国内域名 NRPT 规则」。
+    if (-not $Quiet) {
+        $cnRuleCount = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') }).Count
+        if ($cnRuleCount -eq 0) {
+            Write-Log '提示：还没做国内域名 DNS 分域，国内站点可能被解析到海外边缘 —— 路由对了站点仍走 exit node。用 dns-domestic（或 setup）一并分流。' 'WARN'
+        }
     }
 
     $ks = Get-KillswitchProcess
@@ -1025,7 +1033,16 @@ function Show-Status {
     Write-Host '== Tailscale ==' -ForegroundColor Cyan
     Write-Host ("  backend        : {0}" -f $(if ($ts.Running) { 'Running' } else { '未运行/未登录' }))
     Write-Host ("  exit node      : {0}" -f $(if ($ts.ExitNodeOn) { "$($ts.ExitNodeName) ($($ts.ExitNodeId))" } else { '未启用' }))
-    Write-Host ("  tailscale DNS  : {0}" -f $(if ($ts.DnsOn) { '接管中（国内域名可能解析到海外边缘）' } else { '未接管' }))
+    $cnRuleCount = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') }).Count
+    $dnsDesc = if (-not $ts.DnsOn) {
+        '未接管'
+    } elseif ($cnRuleCount -gt 0) {
+        "接管中；国内域名已分域（{0} 条 NRPT）" -f $cnRuleCount
+    } else {
+        '接管中（国内域名会解析到海外边缘，尚未分域）'
+    }
+    Write-Host ("  tailscale DNS  : {0}" -f $dnsDesc)
 
     Write-Host '== 上行链路 ==' -ForegroundColor Cyan
     if ($v4) {
@@ -1454,93 +1471,150 @@ function Save-DnsBackup {
     }
 }
 
+function Get-CnDomains {
+    <# 读 data\cn-domains.txt：一行一个后缀，# 开头为注释。去掉前导点、去重保序。 #>
+    if (-not (Test-Path -LiteralPath $script:CnDomainFile)) { return @() }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($line in (Get-Content -LiteralPath $script:CnDomainFile -Encoding utf8 -ErrorAction SilentlyContinue)) {
+        $d = $line.Trim()
+        if (-not $d -or $d.StartsWith('#')) { continue }
+        $d = $d.TrimStart('.')
+        if ($d -and $seen.Add($d)) { $out.Add($d) }
+    }
+    return @($out)
+}
+
 function Invoke-DnsDomestic {
-    <# exit node 的 DNS 会把国内域名解析到海外边缘（实测 taobao -> 155.102.x），
-       导致「路由分流了但站点仍被绕到海外」。这里把 DNS 交回国内，MagicDNS 用 NRPT 兜住。 #>
+    <# 分域解析：Tailscale 继续接管 DNS（它自己的 `{.}` catch-all 指向 100.100.100.100，
+       海外域名经 exit node 解析、不被污染），再叠加一批「国内域名后缀 -> 国内 DNS」的 NRPT 规则。
+       NRPT 按最长后缀匹配，国内域名优先命中国内解析器、拿到国内 IP，才能命中国内路由。
+
+       为什么不关 accept-dns、不改网卡 DNS：
+       旧版是全局切 DNS，而且只改了 IPv4；IPv6 的 DNS 仍指向家用路由器，
+       结果 Google 被解析到 185.45.5.35（污染）——实测踩过。只加白名单就没有这个坑。 #>
     $v4 = Get-Uplink IPv4
     if (-not $v4) { throw '找不到上行网卡' }
-    $ti = Get-TailnetInfo
-    $suffix = $ti.Suffix
-    Write-Log ("上行 {0}；tailnet 后缀 {1}；国内 DNS {2}" -f $v4.Alias, $suffix, ($DnsServers -join ', '))
+    $domains = Get-CnDomains
+    if ($domains.Count -eq 0) { throw ("国内域名清单为空或不存在：{0}" -f $script:CnDomainFile) }
+    $domDns = @($DnsServers)[0]
+
+    Write-Log ("上行 {0}；国内域名后缀 {1} 条；国内 DNS {2}" -f $v4.Alias, $domains.Count, $domDns)
 
     if ($DryRun) {
-        Write-Log '[dry-run] tailscale set --accept-dns=false'
-        Write-Log ("[dry-run] {0} 的 DNS -> {1}" -f $v4.Alias, ($DnsServers -join ', '))
-        Write-Log ("[dry-run] NRPT 规则：{0} -> 100.100.100.100（保住 MagicDNS）" -f $suffix)
+        Write-Log '[dry-run] 保持 Tailscale 接管 DNS（海外域名继续经 exit node 解析）'
+        Write-Log ("[dry-run] 重建 {0} 条 NRPT 规则：国内后缀 -> {1}" -f $domains.Count, $domDns)
+        Write-Log ("[dry-run] 抽样：{0}" -f (($domains | Select-Object -First 6 | ForEach-Object { '.' + $_ }) -join ', '))
         return
     }
 
-    # 备份必须排在 accept-dns 和网卡 DNS 都还没改之前 —— 否则记下来的是「改之后」的值，
-    # dns-restore 用这份备份就会把 accept-dns 永久设成 false（实测踩过）。
-    Save-DnsBackup -Uplink $v4
-    & tailscale set --accept-dns=false | Out-Null
-    Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ServerAddresses $DnsServers
-
-    $ruleName = 'TailnetSplit-MagicDNS'
-    Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
-        Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
-    if ($suffix) {
-        Add-DnsClientNrptRule -Namespace $suffix -NameServers '100.100.100.100' -DisplayName $ruleName -ErrorAction SilentlyContinue | Out-Null
+    # 1) 确保 Tailscale 接管 DNS —— 它的 catch-all 是海外域名「不被污染」的保证
+    $corp = $true
+    try { $corp = [bool](& tailscale debug prefs 2>$null | ConvertFrom-Json).CorpDNS } catch { }
+    if (-not $corp) {
+        & tailscale set --accept-dns=true | Out-Null
+        Write-Log 'accept-dns 原为 false，已打开：海外域名继续经 exit node 解析，避免被国内 DNS 污染。'
     }
-    Clear-DnsClientCache
 
-    if ($ti.SelfFqdn) {
-        # 直接 UDP 探 100.100.100.100。Resolve-DnsName 在这个状态下单次要 4.6~6.7 秒（实测），
-        # 而 UDP 只要 2ms —— 慢在 cmdlet，不在 DNS。探的是「有没有应答」，不需要解析出结果。
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $ok = Test-DnsUdp -Server '100.100.100.100' -Name $ti.SelfFqdn -TimeoutMs 1500
-        $sw.Stop()
-        if (-not $ok) {
-            Write-Log '关闭 accept-dns 后 100.100.100.100 不再应答 MagicDNS，已撤回 NRPT 规则（请用 100.x IP 访问 tailnet 设备）。' 'WARN'
-            Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
-                Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
-        } else {
-            Write-Log ("MagicDNS 仍可通过 NRPT 规则解析（UDP 探测 {0}ms）。" -f $sw.ElapsedMilliseconds)
+    # 2) 清掉旧版留下的全局国内 DNS 与 MagicDNS 规则（新方案不需要它们，留着反而让 IPv6 继续被污染）
+    $stale = @((Get-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses |
+        Where-Object { $_ -in @($DnsServers) })
+    if ($stale.Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ResetServerAddresses
+        Write-Log ("网卡 {0} 上残留旧版的国内 DNS（{1}），已重置为自动获取。" -f $v4.Alias, ($stale -join ', '))
+    }
+    Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'TailnetSplit-MagicDNS' |
+        Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+
+    # 3) 幂等重建：按 Namespace 算差量，已存在的跳过，重复跑不会重写上百条
+    $want = @{}
+    foreach ($d in $domains) { $want['.' + $d] = $d }
+    $have = @{}
+    foreach ($r in @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') })) {
+        foreach ($ns in @($r.Namespace)) { $have[$ns] = $r }
+    }
+
+    $removed = 0
+    foreach ($ns in @($have.Keys)) {
+        if (-not $want.ContainsKey($ns)) {
+            $have[$ns] | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+            $removed++
         }
     }
+    $added = 0
+    foreach ($d in $domains) {
+        $ns = '.' + $d
+        if ($have.ContainsKey($ns)) { continue }
+        Add-DnsClientNrptRule -Namespace $ns -NameServers $domDns -DisplayName ($script:CnRulePrefix + $d) -ErrorAction SilentlyContinue | Out-Null
+        $added++
+    }
+    Write-Log ("NRPT 规则：新增 {0} 条，删除 {1} 条，当前应有 {2} 条。" -f $added, $removed, $want.Count)
 
-    # 抽样也改用 UDP 直问：Resolve-DnsName 在 accept-dns=false 之后单次要 6 秒以上（实测）。
-    # 这里只需要确认「国内解析器能用」，具体解析到哪个 IP 由 verify 的实测出口来给。
-    $domDns = @($DnsServers)[0]
-    if (Test-DnsUdp -Server $domDns -Name 'www.taobao.com' -TimeoutMs 2000) {
-        Write-Log ("国内 DNS {0} 应答正常。" -f $domDns)
+    if ($added -eq 0 -and $removed -eq 0) {
+        # 清单没变、规则已经在位：既不用刷缓存也不用再抽样，直接返回
+        Write-Log '规则无变化，跳过缓存刷新与抽样。'
+        Write-Log 'DNS 分域已生效：国内域名走国内解析器，其余交给 Tailscale（经 exit node）。回滚：tailnetsplit.ps1 dns-restore'
+        return
+    }
+
+    Clear-DnsClientCache
+
+    # 4) 抽样：国内解析器可用 + 域名能解析出地址（-QuickTimeout 避免在冷缓存上等十几秒）
+    if (Test-DnsUdp -Server $domDns -Name 'www.baidu.com' -TimeoutMs 1500) {
+        $ip = @(Resolve-DnsName 'www.baidu.com' -Type A -QuickTimeout -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress } | Select-Object -First 2 -ExpandProperty IPAddress)
+        if ($ip.Count -gt 0) {
+            Write-Log ("国内域名抽样：www.baidu.com -> {0}" -f ($ip -join ', '))
+        } else {
+            Write-Log '国内域名抽样：www.baidu.com 暂未返回结果（缓存正在重建，不影响规则生效）。' 'WARN'
+        }
     } else {
         Write-Log ("国内 DNS {0} 没有应答，检查网络或换一个 -DnsServers。" -f $domDns) 'WARN'
     }
-    Write-Log 'DNS 已切回国内。回滚：tailnetsplit.ps1 dns-restore'
+
+    Write-Log 'DNS 分域已生效：国内域名走国内解析器，其余交给 Tailscale（经 exit node）。回滚：tailnetsplit.ps1 dns-restore'
 }
 
 function Invoke-DnsRestore {
-    $ruleName = 'TailnetSplit-MagicDNS'
-    # 这个函数全是写操作（删 NRPT、重置网卡 DNS、清缓存），DryRun 必须在最前面拦住。
-    # 旧版只有 tailscale set 那一行判断了 $DryRun，其余三条照常执行 —— 预演反而改了系统配置。
+    $magicRule = 'TailnetSplit-MagicDNS'
+    $cnRules = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') })
+
+    # 这个函数全是写操作，DryRun 必须在最前面拦住。
     if ($DryRun) {
-        Write-Log ("[dry-run] 删除 NRPT 规则 {0}" -f $ruleName)
-        $bkDry = $null
+        Write-Log ("[dry-run] 删除 {0} 条国内域名 NRPT 规则（{1}*）" -f $cnRules.Count, $script:CnRulePrefix)
+        Write-Log ("[dry-run] 删除 {0}（旧版遗留，如存在）" -f $magicRule)
         if (Test-Path -LiteralPath $script:DnsBackupFile) {
+            $bkDry = $null
             try { $bkDry = Get-Content -LiteralPath $script:DnsBackupFile -Raw -Encoding utf8 | ConvertFrom-Json } catch { }
-        }
-        if ($bkDry) {
-            $addrsDry = @($bkDry.serverAddresses | Where-Object { $_ })
-            if ($addrsDry.Count -gt 0) {
-                Write-Log ('[dry-run] 网卡 DNS 还原为备份值：' + ($addrsDry -join ', '))
-            } else {
-                Write-Log '[dry-run] 网卡 DNS 重置为 DHCP（备份显示原本就是 DHCP）'
+            if ($bkDry) {
+                $addrsDry = @($bkDry.serverAddresses | Where-Object { $_ })
+                if ($addrsDry.Count -gt 0) {
+                    Write-Log ('[dry-run] 检测到旧版备份，网卡 DNS 将还原为：' + ($addrsDry -join ', '))
+                } else {
+                    Write-Log '[dry-run] 检测到旧版备份，网卡 DNS 将重置为 DHCP'
+                }
+                $corpDry = if ($null -ne $bkDry.corpDns) { [bool]$bkDry.corpDns } else { $true }
+                Write-Log ("[dry-run] tailscale set --accept-dns={0}" -f $(if ($corpDry) { 'true' } else { 'false' }))
             }
-            $corpDry = if ($null -ne $bkDry.corpDns) { [bool]$bkDry.corpDns } else { $true }
-            Write-Log ("[dry-run] tailscale set --accept-dns={0}" -f $(if ($corpDry) { 'true' } else { 'false' }))
         } else {
-            Write-Log '[dry-run] 网卡 DNS 重置为 DHCP（没有备份可依）'
-            Write-Log '[dry-run] tailscale set --accept-dns=true（没有备份可依）'
+            Write-Log '[dry-run] 无旧版备份：网卡 DNS 与 accept-dns 不动'
         }
         Write-Log '[dry-run] 清空 DNS 缓存'
         return
     }
-    Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $ruleName |
+
+    # 1) 删国内域名白名单：删掉后这些域名也回到 Tailscale catch-all（经 exit node）
+    if ($cnRules.Count -gt 0) {
+        $cnRules | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
+        Write-Log ("已删除 {0} 条国内域名 NRPT 规则。" -f $cnRules.Count)
+    }
+
+    # 2) 删旧版 MagicDNS 规则（旧方案关掉 accept-dns 才需要，新方案由 Tailscale 自己兜）
+    Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $magicRule |
         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue
 
-    # 优先按 dns-domestic 之前的备份还原。无条件 ResetServerAddresses 会把用户
-    # 手动设的静态 DNS（例如 1.1.1.1）一起清成 DHCP —— 那是"还原"变成"改坏"。
+    # 3) 兼容旧版：如果还有 dns-backup.json，说明是旧版全局切 DNS 留下的，按备份还原一次
     $bk = $null
     if (Test-Path -LiteralPath $script:DnsBackupFile) {
         try { $bk = Get-Content -LiteralPath $script:DnsBackupFile -Raw -Encoding utf8 | ConvertFrom-Json } catch { }
@@ -1549,23 +1623,20 @@ function Invoke-DnsRestore {
         $addrs = @($bk.serverAddresses | Where-Object { $_ })
         if ($addrs.Count -gt 0) {
             Set-DnsClientServerAddress -InterfaceIndex ([int]$bk.ifIndex) -ServerAddresses $addrs
-            Write-Log ("网卡 DNS 已还原为备份值：{0}" -f ($addrs -join ', '))
+            Write-Log ("旧版备份：网卡 DNS 已还原为 {0}" -f ($addrs -join ', '))
         } else {
             Set-DnsClientServerAddress -InterfaceIndex ([int]$bk.ifIndex) -ResetServerAddresses
-            Write-Log '备份显示原本是 DHCP，已重置为 DHCP。'
+            Write-Log '旧版备份：原本是 DHCP，已重置为 DHCP。'
         }
         $corp = if ($null -ne $bk.corpDns) { [bool]$bk.corpDns } else { $true }
         $flag = if ($corp) { 'true' } else { 'false' }
         & tailscale set --accept-dns=$flag | Out-Null
         Remove-Item -LiteralPath $script:DnsBackupFile -Force -ErrorAction SilentlyContinue
-        Write-Log ("DNS 已恢复：按备份还原，accept-dns={0}" -f $flag)
-    } else {
-        $v4 = Get-Uplink IPv4
-        if ($v4) { Set-DnsClientServerAddress -InterfaceIndex $v4.IfIndex -ResetServerAddresses }
-        & tailscale set --accept-dns=true | Out-Null
-        Write-Log 'DNS 已恢复：Tailscale 重新接管解析，网卡 DNS 回到 DHCP（没有备份可依）。' 'WARN'
+        Write-Log ("旧版备份：accept-dns={0}" -f $flag)
     }
+
     Clear-DnsClientCache
+    Write-Log 'DNS 已恢复：国内域名不再单独走国内解析器，全部交给 Tailscale（经 exit node）。'
 }
 
 function Invoke-Setup {
@@ -1586,7 +1657,7 @@ function Invoke-Setup {
     }
 
     if ($DryRun) {
-        Write-Log '[dry-run] 将执行 dns-domestic（关掉 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS）'
+        Write-Log '[dry-run] 将执行 dns-domestic（按 cn-domains.txt 加国内域名 NRPT，其余仍走 Tailscale）'
         Write-Log '[dry-run] 将执行 apply（写 6115 条国内路由；killswitch 在拦会先自动解锁）'
         return
     }

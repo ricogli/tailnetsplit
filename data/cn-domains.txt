@@ -1,0 +1,172 @@
+# TailnetSplit 国内域名后缀清单
+# 一行一个域名后缀（不带前导点），NRPT 按后缀匹配，一条覆盖其所有子域。
+# 规模控制在 200 条以内：实测 1000 条对解析零影响，但写入约 70ms/条，清单越短 setup 越快。
+# 改完跑：tailnetsplit.ps1 dns-domestic
+# 说明：本清单只影响「用哪个解析器」，不影响路由；清单外的站仍然可用，只是可能解析到海外边缘。
+
+# ---- 顶级域兜底：一条覆盖所有 *.cn ----
+cn
+
+# ---- 电商 ----
+taobao.com
+tmall.com
+jd.com
+pinduoduo.com
+suning.com
+vip.com
+dangdang.com
+1688.com
+yhd.com
+mogujie.com
+jumei.com
+xiaohongshu.com
+dewu.com
+kaola.com
+smzdm.com
+
+# ---- 支付 / 金融 ----
+alipay.com
+tenpay.com
+cmbchina.com
+ccb.com
+abchina.com
+bankcomm.com
+pingan.com
+eastmoney.com
+hexun.com
+xueqiu.com
+
+# ---- 社交 / 内容 ----
+weibo.com
+qq.com
+tencent.com
+douyin.com
+kuaishou.com
+bilibili.com
+huya.com
+douyu.com
+iqiyi.com
+youku.com
+sohu.com
+sina.com
+163.com
+126.net
+ifeng.com
+cctv.com
+zhihu.com
+douban.com
+jianshu.com
+csdn.net
+cnblogs.com
+oschina.net
+gitee.com
+segmentfault.com
+v2ex.com
+51cto.com
+
+# ---- 搜索 / 导航 ----
+baidu.com
+so.com
+sogou.com
+haosou.com
+hao123.com
+2345.com
+
+# ---- 出行 ----
+amap.com
+didi.com
+xiaojukeji.com
+didiglobal.com
+
+# ---- 生活服务 ----
+meituan.com
+dianping.com
+ele.me
+58.com
+ganji.com
+ke.com
+lianjia.com
+fang.com
+anjuke.com
+5i5j.com
+zhaopin.com
+51job.com
+lagou.com
+liepin.com
+zhipin.com
+ctrip.com
+qunar.com
+elong.com
+ly.com
+maoyan.com
+damai.cn
+
+# ---- 运营商 ----
+10010.com
+chinaunicom.com
+chinamobile.com
+
+# ---- 云 / 开发 ----
+aliyun.com
+aliyuncs.com
+tencentcloud.com
+huaweicloud.com
+qcloud.com
+jdcloud.com
+baidubce.com
+volcengine.com
+qiniu.com
+upyun.com
+
+# ---- 新闻 / 科技媒体 ----
+caixin.com
+yicai.com
+36kr.com
+huxiu.com
+tmtpost.com
+leiphone.com
+geekpark.net
+sspai.com
+
+# ---- 教育 ----
+xueersi.com
+zuoyebang.com
+yuanfudao.com
+cnki.net
+chaoxing.com
+icourse163.org
+
+# ---- 医疗 ----
+haodf.com
+chunyuyisheng.com
+
+# ---- 汽车 ----
+bitauto.com
+yiche.com
+dongchedi.com
+
+# ---- 游戏 ----
+17173.com
+3dmgame.com
+ali213.net
+gamelook.com
+gcores.com
+mihoyo.com
+yuanshen.com
+
+# ---- 办公 / AI ----
+kingsoft.com
+dingtalk.com
+doubao.com
+baichuan-ai.com
+
+# ---- 其他大站 ----
+360.com
+qihoo.com
+ucweb.com
+wandoujia.com
+coding.net
+
+# ---- 公网 IP 查询（verify 的国内端点靠这两条才能解析到国内服务器）----
+3322.net
+ipip.net

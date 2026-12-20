@@ -128,7 +128,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | 你可能犯的错 | 现在会怎样 |
 | --- | --- |
 | 忘了 unlock，直接 `apply` | 自动解锁后继续写，不报错。日志里有一行 `检测到 killswitch 拦截…自动解锁后再写路由` |
-| 只写路由、漏了 `dns-domestic` | `apply` 结束时会提示「Tailscale 仍在接管 DNS，国内域名可能被解析到海外」 |
+| 只写路由、漏了 `dns-domestic` | `apply` 结束时会提示「还没做国内域名 DNS 分域，国内站点可能被解析到海外边缘」 |
 | 没开 exit node 就跑 `apply` | 直接拒绝并说明原因（写了也是污染路由表），`-Force` 可越过 |
 
 `setup` 完成后 `verify` 的期望输出（节选）：
@@ -179,8 +179,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `watch`                        | 是     | 常驻：网卡 / 网关 /exit node / 清单变化时自动重算（`-IntervalSeconds` 默认 30） |
 | `unlock`                       | 是     | 结束 `tailscaled.exe /firewall` 子进程，临时关掉 killswitch，并自检是否成功   |
 | `lock`                         | 是     | 重启 Tailscale 服务，恢复 killswitch                               |
-| `dns-domestic`                 | 是     | 先备份原状态，再关 Tailscale DNS 接管 + 国内 DNS + NRPT 保住 MagicDNS      |
-| `dns-restore`                  | 是     | 按备份还原（网卡 DNS 与 `accept-dns` 的原值）；没有备份文件时退回重置为 DHCP |
+| `dns-domestic`                 | 是     | 按 `data/cn-domains.txt` 给国内域名后缀加 NRPT（走国内解析器），其余仍交给 Tailscale。幂等 |
+| `dns-restore`                  | 是     | 删掉这些 NRPT 规则，回到全部走 Tailscale。网卡 DNS 与 `accept-dns` 全程不动 |
 | `task-install` / `task-remove` | 是     | 注册 / 删除开机自启的计划任务 `TailnetSplit`（SYSTEM 身份跑 `watch`，带 `-AutoUnlock`）         |
 
 通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（显式指定走哪块网卡，多网卡选错时用）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
@@ -193,43 +193,79 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 ***
 
-## 五、DNS：不做这一步，分流只生效一半
+## 五、DNS：只做路由不分流 DNS，等于白做
 
-启用 exit node 且 Tailscale 接管 DNS 时，国内域名是被**海外解析器**解析的。本机实测（exit node 在海外）：
+### 5.1 先看清两边的陷阱
 
+DNS 解析结果**决定路由命中**。所以 DNS 配错，路由表再全也没用。而这里有两个方向相反的坑：
 
+| 配法 | 国内域名 | 海外域名 |
+| --- | --- | --- |
+| 全部交给 Tailscale（不做任何 DNS 处理） | 解析到阿里 / 腾讯 / 百度的**海外边缘**（155.102.x、138.113.x、148.153.x），IP 不在国内清单里 → 被路由到 exit node | ✅ 干净 |
+| 全局切成国内 DNS（早期版本的做法） | ✅ 国内 IP | ❌ **被污染**。`223.5.5.5` 把 `www.google.com` 解析成 `185.45.5.35`，浏览器连到假 IP，隧道明明是通的也打不开 |
 
-| 域名                                                  | 解析结果                            | 归属        |
-| --------------------------------------------------- | ------------------------------- | --------- |
-| [www.taobao.com](https://www.taobao.com)（耗时 1710ms） | 155.102.176.108                 | 阿里海外边缘    |
-| [www.jd.com](https://www.jd.com)                    | 138.113.24.64 / 157.185.156.194 | 腾讯 / 京东海外 |
-| [www.bilibili.com](https://www.bilibili.com)        | 148.153.56.162                  | B 站海外     |
-| [www.baidu.com](https://www.baidu.com)              | 103.235.47.188                  | 百度海外      |
+也就是说：**「全交给出口节点」和「全切国内」两头都会坏，只是坏的方向不同。**
 
-这些 IP 不在国内清单里，于是「国内站点」会拿到海外 IP，然后被路由到 exit node —— 等于白分流。
+> 早期版本踩的第二个坑更隐蔽：它只改了网卡的 **IPv4** DNS，IPv6 的 DNS 还指着家用路由器 `fd00:xxxx:xxxx::1`，而那个路由器同样返回污染地址。所以即使「切成国内」这件事做了，Google 依然打不开 —— 双引擎下漏改一半，症状和全没改一样。
 
-**实测对照**（同一份路由，4288/4288 全绿、killswitch 已解除，只差 DNS 这一步）：
+### 5.2 现在的做法：按域名分域，两边各走各的
 
-| | 第 2 段「实测出口」 |
-| --- | --- |
-| 未做 `dns-domestic` | 国内端口仍是 exit node 的公网 IP，与海外完全相同 |
-| 做了 `dns-domestic` | 国内端口变成家宽公网 IP（85ms），海外端口仍是 exit node IP |
+Tailscale 继续接管 DNS，它在系统里留了一条 catch-all 的 NRPT 规则（`. → 100.100.100.100`）。本工具不碰它，只**在上面叠一批国内域名后缀的规则**：
 
-`dns-domestic` 的做法：
+```
+NRPT（最长后缀优先）
+  .taobao.com  → 223.5.5.5       ← 本工具加的 133 条
+  .baidu.com   → 223.5.5.5
+  .cn          → 223.5.5.5
+  .your-tailnet.ts.net → 100.100.100.100   ← Tailscale 的 MagicDNS
+  .            → 100.100.100.100        ← Tailscale 的 catch-all（海外域名走这里）
+```
 
+结果：国内域名命中最具体的规则、拿到国内 IP、走本地；其余落到 catch-all、经 exit node 解析。
 
+**关键点：不关 `accept-dns`、不改网卡 DNS。** 因此不存在「IPv4 改了、IPv6 没改」的那种半截状态。
 
-1. `tailscale set --accept-dns=false`（不再接管系统 DNS）
+### 5.3 清单
 
-2. 物理网卡 DNS 设为 `223.5.5.5` + `119.29.29.29`
+`data/cn-domains.txt`，一行一个后缀，133 条，随仓库分发。改完跑 `tailnetsplit.ps1 dns-domestic` 即可增量生效（幂等：没变化的规则不会重写）。
 
-3. 给 tailnet 后缀（如 `.example-tailnet.ts.net`）加一条 **NRPT 规则 → 100.100.100.100**，保住 MagicDNS
+清单是**手写的、可审计的**：`.cn` 一条覆盖所有 `*.cn`，其余是电商、支付、社交、出行、云、媒体等高频站的主域名。刻意不拉全量清单，原因见下表的实测：
 
-   （实测直接向 100.100.100.100 查询 MagicDNS 是通的）
+| NRPT 规则数 | google 解析中位 | 相对基线 | 首次写入耗时 |
+| --- | --- | --- | --- |
+| 1 | 202.3ms | — | — |
+| 201 | 201.8ms | -1ms | 23.9s |
+| 1001 | 203.4ms | +1ms | 72.5s |
+| 2001 | 221.3ms | +19ms | 128.8s |
 
-4. 若第 3 步在关闭接管后失效，脚本会自动撤回 NRPT 规则并提示改用 `100.x` IP 访问 tailnet 设备
+**解析路径是哈希查找，规则数不影响查询性能**（1000 条时 +1ms）；但**写入是线性的**，约 70ms/条。所以规模控制在 200 条上下：覆盖日常高频站，写入 20 秒级，清单还能一眼看完。
 
-代价：tailnet 内按主机名访问依赖 NRPT 是否继续生效；失效时用 IP。
+清单外的国内站不会坏，只是回到「解析到海外边缘 → 走 exit node」的老路，慢一些但仍能打开。
+
+### 5.4 回滚
+
+`tailnetsplit.ps1 dns-restore`：删掉这 133 条规则，国内域名也回到 catch-all。网卡 DNS 与 `accept-dns` 全程没动，所以不需要还原。
+
+### 5.5 实测（本机 Win11，exit node 在海外）
+
+```
+www.google.com    -> 142.251.157.119, 142.251.15x...     ← 海外，未污染
+www.youtube.com   -> 142.251.153.4, 142.251.15x...       ← 海外，未污染
+www.baidu.com     -> 183.240.99.224, 111.45.11.5         ← 国内（移动广东）
+www.taobao.com    -> 120.240.195.49, 120.240.195.48      ← 国内
+www.jd.com        -> 120.232.40.141, 114.67.160.150      ← 国内
+www.bilibili.com  -> 183.232.239.21, 120.240.224.12      ← 国内
+```
+
+对应 `verify`：
+
+```
+国内   http://ip.3322.net     203.0.113.45   83 ms     ← 家宽公网 IP
+海外   https://api.ipify.org  198.51.100.7  1022 ms     ← exit node 公网 IP
+判定   ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开
+```
+
+（`ip.3322.net` 和 `myip.ipip.net` 本身也在清单里 —— 否则 verify 的国内端点会解析到海外，把结论带偏。）
 
 
 
@@ -246,7 +282,7 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 | 保持 exit node 语义 | ✅ 是，海外流量照旧走出口节点                            | ❌ 没了，改成代理链                        |
 | 组件数             | 0 个新进程（脚本 + 计划任务）                          | +2（gost 服务、本地 TUN 客户端）            |
 | 分流粒度            | 按 **IP 段**（国家 / 地区级）                       | 按 **域名 / IP / 进程**，可 geosite 精细控制 |
-| DNS 分流          | 需 `dns-domestic` 这一步，粒度较粗                  | 规则引擎一体化处理                         |
+| DNS 分流          | 按**域名后缀白名单**（133 条），粒度到站点级        | 规则引擎一体化处理（geosite）              |
 | 代价              | 要自己编译 Tailscale，版本升级要重新打补丁；killswitch 保护消失 | 多一层 TUN 驱动，多两个常驻进程                |
 | 维护风险            | 补丁与上游 `router_windows.go` 冲突               | 规则库 / 内核升级                        |
 
@@ -284,6 +320,7 @@ lib\TsRouteApi.cs           路由读写：IP Helper API v2 的 P/Invoke 封装�
 tools\update-cn-list.ps1    刷新并压缩国内 CIDR（无第三方依赖，IPv4/IPv6 共用 BigInteger 实现）
 data\cn-v4.txt              4288 条（IPv4）
 data\cn-v6.txt              1827 条（IPv6）
+data\cn-domains.txt         133 条国内域名后缀（DNS 分域用，一行一个）
 data\meta.json              清单来源 / 生成时间 / 条数
 patches\*.patch             Tailscale 补丁（关 killswitch）
 state\                      运行状态、日志、编译产物（已在 .gitignore）
@@ -358,8 +395,10 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 ```
 [INFO] === setup：DNS 分流 → 写路由（killswitch 会自动处理）===
-[INFO] 国内域名解析抽样 www.taobao.com -> 120.240.195.48,120.240.195.49
-[INFO] DNS 已切回国内。
+[INFO] 上行 Wi-Fi 2；国内域名后缀 133 条；国内 DNS 223.5.5.5
+[INFO] NRPT 规则：新增 133 条，删除 0 条，当前应有 133 条。
+[INFO] 国内域名抽样：www.baidu.com -> 111.45.11.5, 183.240.99.224
+[INFO] DNS 分域已生效：国内域名走国内解析器，其余交给 Tailscale（经 exit node）。
 [WARN] 检测到 killswitch 拦截（blocked），自动解锁后再写路由…
 [INFO] 解锁成功（13ms）
 [INFO] 写入完成：IPv4 4288/4288，IPv6 1827/1827（0.4s）
@@ -368,7 +407,14 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 路由 72/47 → 4360/1874（72+4288 / 47+1827）。
 
-**速度实测**：`setup` 约 **12 秒**，单跑 `dns-domestic` 约 **9 秒**（路由写入只要 0.4~0.6 秒，不是瓶颈）。DNS 自检已经从 `Resolve-DnsName` 换成手搓 UDP 直问——前者在 `accept-dns=false` 之后对 `100.100.100.100` 单次要 4.6~6.7 秒，后者只要 66~80ms。剩下的大头是 Windows 自己重配网卡 DNS（`Set-DnsClientServerAddress`），实测在 1~21 秒之间波动、取决于 DNSCache 当时的服务状态，这一项脚本绕不开。
+**速度实测**（本机 Win11 + PS 5.1，提权）：
+
+- 首次 `dns-domestic` 约 **36 秒**：其中 133 条 NRPT 写入约 18 秒（`Add-DnsClientNrptRule` 约 135ms/条），其余是清 DNS 缓存与冷缓存下的一次抽样解析
+- 清单没变时重跑 **< 1 秒**（幂等：按 Namespace 算差量，无变化就跳过缓存刷新与抽样）
+- 路由写入只要 0.4~0.6 秒，不是瓶颈
+- `setup` = DNS + 路由，首次约 **40 秒**
+
+清单要加很多条时的参考：NRPT 写入是线性的，1000 条约 72 秒、2000 条约 129 秒；但解析性能不受影响（见 5.3 表）。
 
 ## 十一、验证状态（诚实版）
 
@@ -382,6 +428,8 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 | 补丁 `git apply --check` 通过、`gofmt` 语法通过     | ✅ 确认                                                                                                 |
 | 补丁的完整编译                                    | ⚠️ 本机 go 1.27.5 与该提交的 `go-json-experiment` 依赖不匹配（`undefined: json.SkipFunc`，与本补丁无关），需用你平时构建该分支的工具链验证 |
 | `apply` 实际写入路由                             | ✅ 已提权实测：IPv4 4288/4288、IPv6 1827/1827 全部生效，0 失败（全量核对，写 + 核对 0.5s，全程 2.7s）                            |
+| **DNS 分域（133 条 NRPT）**                     | ✅ 已提权实测：google/youtube 解析到 `142.251.15x`（未污染），baidu/taobao/jd/bilibili 全部解析到国内 IP；`verify` 国内出口 `203.0.113.45`、海外 `198.51.100.7` |
+| NRPT 规模与解析性能                              | ✅ 实测：1 / 201 / 1001 / 2001 条规则下 google 解析中位 202.3 / 201.8 / 203.4 / 221.3ms —— 查询是哈希查找，规则数基本无影响 |
 | `remove` 摘除路由                              | ✅ 已实测：6115 条全部摘除，路由表回到 72/47（1.2s）                                                                   |
 | 幂等性（连跑两次 `apply`）                          | ✅ 已实测：第二次 0 条差量、1.2s                                                                                 |
 | 双引擎跑通（pwsh 7.6.4 + Windows PowerShell 5.1） | ✅ `status` / `verify` / `apply -DryRun` / `off -DryRun` / `panic -DryRun` / `on -DryRun` 全部实跑        |
@@ -432,7 +480,7 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 测出口的做法是**刻意不绑源地址**：让内核按路由表决定，测出来的才是真实结果。国内方向打国内 IP 上的查询服务（`myip.ipip.net`，备用 `ip.3322.net`），海外方向打海外服务（`api.ipify.org`），系统代理一律关掉，否则看到的不是真出口。
 
-一个边界：查询用的是**域名**，所以 DNS 也参与决定出口。如果没做 `dns-domestic`、Tailscale 仍在接管 DNS，国内查询域名有可能被解析到海外边缘节点，这个「国内」请求实际上也走了 exit node —— 这不算误报，它如实反映了当前的流量路径，只是提醒你该把 DNS 也分流掉。第 4 段在「两个方向 IP 相同」时会把这个可能性一并列出来。
+一个边界：查询用的是**域名**，所以 DNS 也参与决定出口。国内方向的端点（`myip.ipip.net` / `ip.3322.net`）本身就在 `data/cn-domains.txt` 里，做完 `dns-domestic` 才会解析到国内服务器、走本地；没做分域时它们会被解析到海外边缘，于是「国内」请求其实也走 exit node —— 这不算误报，它如实反映了当前流量路径，也提醒你该把 DNS 分域补上。第 4 段在「两个方向 IP 相同」时会把这个可能性一并列出。
 
 `verify -NoProbe` 跳过第 2 段，只看路由，秒回。
 
@@ -549,7 +597,7 @@ git push -u origin main
 
 许可证：MIT（见 `LICENSE`）。
 
-`data\` 两个清单（约 105KB）是随仓库走的，克隆下来直接能 `apply`，不必先联网拉清单；想更新就 `tools\update-cn-list.ps1` 再提交。
+`data\` 的两个 CIDR 清单（约 105KB）和 `cn-domains.txt` 都随仓库走，克隆下来直接能 `apply` + `dns-domestic`，不必先联网拉清单；CIDR 想更新就 `tools\update-cn-list.ps1`，域名清单直接编辑 `data\cn-domains.txt` 后重跑 `dns-domestic`。
 
 
 
