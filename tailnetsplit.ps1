@@ -1284,9 +1284,32 @@ function Invoke-Log {
 
 # ---------------------------------------------------------------- 计划任务 / 守护
 
+function Resolve-StableHost {
+    <# 选一个「开机时一定还在」的解释器。
+       当前进程可能是沙箱/临时环境里的 pwsh（本工具自己就常被别的 agent 在
+       sandbox_runtime 下拉起），把那种路径写进计划任务，开机时会指向一个
+       不存在或已被清理的文件 —— 任务看起来注册成功，实际永远起不来。 #>
+    $cands = @(
+        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'PowerShell\7\pwsh.exe'),
+        (Join-Path $env:USERPROFILE 'scoop\shims\pwsh.exe'),
+        (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    )
+    foreach ($c in $cands) {
+        if ($c -and (Test-Path -LiteralPath $c)) { return $c }
+    }
+    $self = (Get-Process -Id $PID).Path
+    if ($self -and $self -notmatch 'sandbox_runtime|[\\/]Temp[\\/]') { return $self }
+    return $null
+}
+
 function Invoke-TaskInstall {
-    # 用当前宿主解释器，而不是硬编码 pwsh.exe —— 别人机器上可能只有 Windows PowerShell 5.1
-    $hostExe = (Get-Process -Id $PID).Path
+    # 解释器必须是系统里长期存在的那个，不能直接用当前进程路径（可能是沙箱）
+    $hostExe = Resolve-StableHost
+    if (-not $hostExe) {
+        Write-Log '找不到可长期使用的 PowerShell（当前进程在沙箱/临时路径）。请在普通终端里跑 task-install。' 'ERROR'
+        throw '没有稳定的宿主解释器，task-install 已中止。'
+    }
     # 必须带 -AutoUnlock：没打补丁的机器上，重启后 killswitch 会跟着 exit node 回来，
     # 此时 watch 里的 apply 会被 killswitch 检查拒绝，自动分流永远恢复不了。
     # 打了补丁的机器不会进入 blocked 状态，这段逻辑自然不触发。
@@ -1307,7 +1330,18 @@ function Invoke-TaskInstall {
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
-    Register-ScheduledTask -TaskName 'TailnetSplit' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+    try {
+        Register-ScheduledTask -TaskName 'TailnetSplit' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Log ("注册计划任务失败：{0}" -f $_.Exception.Message) 'ERROR'
+        throw
+    }
+    # 只看注册返回不够：回查一次，确认任务真的落进系统
+    $chk = Get-ScheduledTask -TaskName 'TailnetSplit' -ErrorAction SilentlyContinue
+    if (-not $chk) {
+        Write-Log 'Register-ScheduledTask 没报错，但回查不到 TailnetSplit；请用管理员打开 taskschd.msc 确认。' 'ERROR'
+        throw '计划任务回查失败'
+    }
     Write-Log ("已注册计划任务 TailnetSplit（{0} 以 SYSTEM 身份常驻 watch，带 -AutoUnlock）" -f $hostExe)
     if ($uplinkName) {
         Write-Log ("已锁定上行网卡：{0}（开机后 SYSTEM 环境直接用它，不再自动探测；换网卡后重跑 task-install 即可）" -f $uplinkName)
