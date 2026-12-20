@@ -1,5 +1,4 @@
-// TsRouteApi.cs —— Windows 路由表读写（IP Helper API v2）
-// 由豆包（AI）与 Rico 共同完成，2026-12-19。
+﻿// TsRouteApi.cs —— Windows 路由表读写（IP Helper API v2）
 //
 // 为什么不用 netsh：
 //   `netsh -f` 每条路由都是一次完整的命令行解析 + netsh 内部状态机，实测 3.2 ms/条；
