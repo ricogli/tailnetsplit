@@ -182,8 +182,44 @@ function Assert-Admin {
     if ($DnsServers)      { $argList += @('-DnsServers', ($DnsServers -join ',')) }
     if ($LegacyNetsh)     { $argList += '-LegacyNetsh' }
     $argList += @('-IntervalSeconds', $IntervalSeconds)
-    Start-Process -FilePath (Get-Process -Id $PID).Path -Verb RunAs -ArgumentList $argList | Out-Null
-    exit
+
+    # 关键：不能「拉起提权进程就 exit」。那样用户只看到一行「正在请求提权」，
+    # 之后既不知道 UAC 有没有点，也不知道到底成没成 —— 这正是 task-install
+    # 被反复怀疑「到底装没装」的原因。这里等它跑完，把日志尾部回显出来。
+    $exe = (Get-Process -Id $PID).Path
+    try {
+        $pr = Start-Process -FilePath $exe -Verb RunAs -PassThru -ArgumentList $argList -ErrorAction Stop
+    } catch {
+        Write-Log ("提权被取消或启动失败：{0}" -f $_.Exception.Message) 'ERROR'
+        Write-Host '  提权被取消，什么都没做。' -ForegroundColor Red
+        exit 1
+    }
+    if (-not $pr) {
+        Write-Log '提权被取消，操作未执行。' 'ERROR'
+        exit 1
+    }
+
+    # watch 是常驻进程，提权窗口会一直开着，不能在这儿傻等
+    if ($Action -eq 'watch') {
+        Write-Host '  已在新窗口以管理员身份启动 watch（关掉那个窗口即停止；开机自启请用 task-install）。' -ForegroundColor Green
+        exit 0
+    }
+
+    Write-Host '  已弹出 UAC：请在弹窗里点「是」。完成后这里会自动回显结果…' -ForegroundColor Yellow
+    [void]$pr.WaitForExit()
+    $code = $pr.ExitCode
+
+    $tail = @()
+    if (Test-Path -LiteralPath $script:LogFile) {
+        $tail = @(Get-Content -LiteralPath $script:LogFile -Tail 15 -Encoding utf8 -ErrorAction SilentlyContinue)
+    }
+    if ($tail.Count -gt 0) {
+        Write-Host '  --- 提权进程输出 ---' -ForegroundColor DarkGray
+        foreach ($l in $tail) { Write-Host ("  {0}" -f $l) -ForegroundColor DarkGray }
+    }
+    if ($code -eq 0) { Write-Host '  ✓ 已完成（退出码 0）' -ForegroundColor Green }
+    else             { Write-Host ("  ✗ 失败（退出码 {0}），见上面日志" -f $code) -ForegroundColor Red }
+    exit $code
 }
 
 # ---------------------------------------------------------------- 拓扑探测
@@ -1027,7 +1063,10 @@ function Show-Status {
         $pauseAt = if ($pauseInfo.at -is [datetime]) { $pauseInfo.at.ToString('yyyy-MM-dd HH:mm:ss') } else { $pauseInfo.at }
         Write-Host ("  停用时间/原因  : {0} / {1}" -f $pauseAt, $pauseInfo.reason)
     }
-    Write-Host ("  开机守护任务   : {0}" -f $(if ($task) { '已注册（TailnetSplit）' } else { '未注册' }))
+    Write-Host ("  开机守护任务   : {0}" -f $(if ($task) { '已注册（TailnetSplit）' } else { '未注册 / 当前权限看不到' }))
+    if (-not $task) {
+        Write-Host '                   （管理员终端跑 Get-ScheduledTask -TaskName TailnetSplit 可确认；非管理员查 SYSTEM 任务可能被拒）' -ForegroundColor DarkGray
+    }
     Write-Host '  一键还原       : tailnetsplit.ps1 off（摘路由）| panic（停服务，瞬时）' -ForegroundColor DarkGray
 
     Write-Host '== Tailscale ==' -ForegroundColor Cyan
