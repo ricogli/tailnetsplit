@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     TailnetSplit —— 在 Windows 上使用 Tailscale exit node 时，让中国大陆目的地走本地物理链路。

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     拉取并压缩「中国大陆 IP 段」，生成 data\cn-ipv4.txt / data\cn-ipv6.txt。
 
