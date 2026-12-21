@@ -327,7 +327,14 @@ function Get-Uplink {
         $hit = $nics | Where-Object { $_.Name -eq $ForceAlias } | Select-Object -First 1
         if (-not $hit) { throw "找不到名为 '$ForceAlias' 的活动网卡（可用 Get-NetAdapter 查看）" }
         $c = New-UplinkCandidate $hit $Family
-        if (-not $c) { throw "网卡 '$ForceAlias' 上没有 $Family 网关，无法作为上行" }
+        if (-not $c) {
+            # IPv6 是可选能力：酒店 / 公共 Wi-Fi / 部分家用路由器根本没有 IPv6 网关。
+            # 这时绝不能抛错 —— 一抛错，watch 每轮都在这里炸，连 IPv4 分流也一起停摆。
+            # 也刻意不在这里写日志：Get-Uplink 每轮被多处调用（watch / apply / 状态签名），
+            # 在这里打日志就是一分钟刷好几行。提示交给调用方按「状态变化」打一次（见 Invoke-Watch 的 $noV6Logged）。
+            if ($Family -eq 'IPv6') { return $null }
+            throw "网卡 '$ForceAlias' 上没有 $Family 网关，无法作为上行"
+        }
         return $c
     }
 
@@ -827,7 +834,47 @@ function Invoke-Apply {
         $plan.IPv6 | Select-Object -First 5 | ForEach-Object { Write-Log "  [dry-run] ipv6 add route $_ -> $($v6.NextHop)" }
         return
     }
-    if ($plan.IPv4.Count -eq 0 -and $plan.IPv6.Count -eq 0) {
+    # 早退不能放在清理之前：如果这一轮只需要「删掉上一轮指向旧上行的路由」而没有新增，
+    # $plan 两族都是 0，一早就 return 掉，清理段永远轮不到执行
+    # （实测：从有 IPv6 的网络换到没有 IPv6 的网络，state 里的旧 uplink6 会一直留着）。
+    $stale = $false
+
+    # 网关 / 网卡变了的话，必须先把上一轮写进去的旧路由摘掉再写：
+    # CreateIpForwardEntry2 对「同一前缀 + 同一网卡、只是下一跳不同」返回 5010（已存在），
+    # 它不会改写。于是 apply 会一直显示 0/4310，而旧路由全指着已经失效的网关 —— 换个 Wi-Fi 就中招。
+    if ($api) {
+        $prev = $null
+        if (Test-Path -LiteralPath $script:StateFile) {
+            try { $prev = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json } catch { }
+        }
+        if ($prev) {
+            foreach ($fam in @('IPv4', 'IPv6')) {
+                $old = if ($fam -eq 'IPv4') { $prev.uplink4 } else { $prev.uplink6 }
+                $new = if ($fam -eq 'IPv4') { $v4 } else { $v6 }
+                # 只要求「旧上行存在」：$new 为空恰恰是最需要清理的情形 —— 从有 IPv6 的网络
+                # 换到没有 IPv6 的网络（换 Wi-Fi、换酒店、开热点）时，上一轮写进去的几千条
+                # IPv6 路由会继续指着已经不在的网关，而 $all6 在没有 IPv6 上行时是空数组，
+                # 所以这里必须现取清单，否则「先摘旧路由」这段会被 Count 判空直接跳过。
+                if (-not $old) { continue }
+                if ($new -and [int]$old.IfIndex -eq [int]$new.IfIndex -and
+                    (Format-NextHop $old.NextHop) -eq (Format-NextHop $new.NextHop)) { continue }
+                $stale = $true
+                $list = if ($fam -eq 'IPv4') { $all4 } else { $(if ($all6.Count -gt 0) { $all6 } else { @(Get-CnPrefixes IPv6) }) }
+                if ($list.Count -eq 0) { continue }
+                $msg = ''
+                $n = $api::DeleteMany([string[]]$list, $fam, [int]$old.IfIndex, (Format-NextHop $old.NextHop), [ref]$msg)
+                if ($new) {
+                    Write-Log ("上行变了（{0}：if {1} gw {2} → if {3} gw {4}），先摘旧路由 {5} 条{6}" -f `
+                        $fam, $old.IfIndex, $old.NextHop, $new.IfIndex, $new.NextHop, $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
+                } else {
+                    Write-Log ("上行消失（{0}：if {1} gw {2} 已不可用），先摘旧路由 {3} 条{4}；本轮不再写 {0}" -f `
+                        $fam, $old.IfIndex, $old.NextHop, $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
+                }
+            }
+        }
+    }
+
+    if ($plan.IPv4.Count -eq 0 -and $plan.IPv6.Count -eq 0 -and -not $stale) {
         Write-Log '路由已是最新，无需变更。'
         return
     }
@@ -1146,6 +1193,17 @@ function Show-Status {
         $cn = @(Get-CnPrefixes IPv4)
         $ok = @($cn | Where-Object { $table[$_] -and [int]$table[$_].ifIndex -eq $v4.IfIndex -and (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
         Write-Host ("  IPv4           : {0}/{1} 条已指向 {2}" -f $ok, $cn.Count, $v4.Alias)
+        # 有这条但下一跳不是当前网关：多半换了网络（网关变了）。这种状态下 apply 若不先摘，
+        # CreateIpForwardEntry2 会一直回「已存在」，看着是 0/4310 却怎么跑都补不上。
+        $wrong4 = @($cn | Where-Object {
+            $r = $table[$_]
+            $r -and -not ([int]$r.ifIndex -eq $v4.IfIndex -and (Format-NextHop $r.NextHop) -eq (Format-NextHop $v4.NextHop))
+        })
+        if ($wrong4.Count -gt 0) {
+            $hops = ($wrong4 | ForEach-Object { "if {0} gw {1}" -f $table[$_].ifIndex, (Format-NextHop $table[$_].NextHop) } |
+                Sort-Object -Unique) -join '、'
+            Write-Host ("                   其中 {0} 条存在但下一跳过期（{1}）—— 换过网络的话，跑一次 apply 会先摘旧的再写" -f $wrong4.Count, $hops) -ForegroundColor Yellow
+        }
     }
     if ($v6) {
         $table6 = Get-RouteTable IPv6
@@ -1595,6 +1653,7 @@ function Invoke-Watch {
     $last = ''
     $pausedLogged = $false
     $noUplinkLogged = $false
+    $noV6Logged = $false
     $lastKillAttempt = [datetime]::MinValue
     $fails = 0
     $sleep = $IntervalSeconds
@@ -1617,6 +1676,14 @@ function Invoke-Watch {
                 continue
             }
             if ($noUplinkLogged) { Write-Log '物理上行恢复，继续守护'; $noUplinkLogged = $false; $last = '' }
+            # IPv6 是可选能力：无 IPv6 网关时只降级处理 IPv4，并且只在状态变化时提示一次。
+            # Get-Uplink 本身不再写日志（它每分钟会被调用多次），避免日志被重复 INFO 刷屏。
+            if ($v6) {
+                if ($noV6Logged) { Write-Log 'IPv6 上行恢复（有 IPv6 网关），恢复写入 IPv6 国内路由'; $noV6Logged = $false; $last = '' }
+            } elseif (-not $noV6Logged) {
+                Write-Log '当前没有 IPv6 网关：本轮只处理 IPv4，IPv6 目的地走 exit node' 'INFO'
+                $noV6Logged = $true
+            }
             $sig = New-StateSignature -V4 $v4 -V6 $v6 -Ts $ts
             # 必须先解锁再写路由。没打补丁的机器上，Invoke-Apply 一旦测到 killswitch 就 throw，
             # 这段原先排在 apply 之后，throw 直接跳进 catch，AutoUnlock 永远轮不到执行 ——

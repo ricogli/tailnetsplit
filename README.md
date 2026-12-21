@@ -58,6 +58,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 - **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
 - **微信系清单也是快照**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成。微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见 5.8 节）。
 - **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
+- **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾，但它**必须真的重启过**才能加载新脚本；`status` 出现「N 条存在但下一跳过期」就是这个信号。
 
 > **读法建议**：「一～四」是结论、数据流、上手、命令表；「五、DNS」解释为什么默认不做分域；「九～十一」是限制与实测证据；「十二」是排错与还原；「十五」是性能优化过程。只想用的话，前四节加十二节够了。
 
