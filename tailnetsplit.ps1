@@ -119,7 +119,10 @@ $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
 # watch 的存活凭证。故意独立于 state.json：那份是 apply 的账本，写者一多就得抢锁，
 # 而心跳只是「我还在转」的旁证，几十字节、每轮覆盖写一次。
 $script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
-$script:Version = '1.1.2'
+# 单写者锁。存在感极低（0 字节、进程退出由内核自动释放），但它是「路由表 + state.json
+# 只能有一个写者」的唯一屏障。绝不删除这个文件：删了再建会引入删-重建竞态。
+$script:LockFile  = Join-Path $StateDir '.lock'
+$script:Version = '1.2.0'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -184,8 +187,9 @@ function Test-Paused {
 function Set-Pause {
     param([bool]$Paused, [string]$Reason = '')
     if ($Paused) {
-        [pscustomobject]@{ at = (Get-Date).ToString('o'); reason = $Reason } |
-            ConvertTo-Json | Set-Content -LiteralPath $script:PauseFile -Encoding utf8
+        # 原子写：status / watch 都在读这个文件，半截 JSON 会让「总开关」显示成读不出来
+        Write-JsonAtomic -Path $script:PauseFile -Depth 2 `
+            -Object ([pscustomobject]@{ at = (Get-Date).ToString('o'); reason = $Reason })
     } else {
         Remove-Item -LiteralPath $script:PauseFile -Force -ErrorAction SilentlyContinue
     }
@@ -218,6 +222,68 @@ function Set-Heartbeat {
             Write-Log ("心跳写入失败（不影响分流，下一轮重试）：{0}" -f $_.Exception.Message) 'WARN'
         }
     }
+}
+
+function Write-JsonAtomic {
+    <# 原子落盘 JSON：先写同目录临时文件，再一步换掉目标。
+       目的不是性能，是「并发可见性」：status / verify 随时在读 state.json，
+       而 Set-Content 是截断再写 —— 读到半截 JSON 就 ConvertFrom-Json 抛错，表现成工具偶发坏掉。
+       临时文件必须与目标同目录（同卷），否则 File.Replace 会失败。 #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowNull()]$Object,
+        [int]$Depth = 6
+    )
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = '{0}.{1}.tmp' -f $Path, $PID
+    $json = $Object | ConvertTo-Json -Depth $Depth
+    [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+    # 有 3 参 Move（.NET Core 3+ / pwsh 7）就优先用它：同卷是 MoveFileEx(REPLACE_EXISTING)，一步换掉且不需要备份文件。
+    if (-not (Test-Path variable:script:HasMoveOverwrite)) {
+        $script:HasMoveOverwrite = [bool]([IO.File].GetMethods() |
+            Where-Object { $_.Name -eq 'Move' -and $_.GetParameters().Count -eq 3 })
+    }
+    try {
+        if ($script:HasMoveOverwrite) {
+            [IO.File]::Move($tmp, $Path, $true)
+        } elseif (Test-Path -LiteralPath $Path) {
+            # .NET Framework 没有覆盖式 Move，只能 Replace。第三参必须传真正的 null：
+            # PowerShell 的 $null 会被绑成空字符串，于是报 "The path is empty"（v1.2.0 首测就踩到了）
+            [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tmp, $Path)
+        }
+    } catch {
+        # 网络盘 / 跨卷 / 目标被独占：降级成「删旧 + 改名」。这一瞬间不是原子的，所以要留 WARN
+        Write-Log ("原子写失败（{0}），降级为非原子写入：{1}" -f $_.Exception.Message, $Path) 'WARN'
+        Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        [IO.File]::Move($tmp, $Path)
+    }
+}
+
+function Enter-StateLock {
+    <# 单写者：独占打开 state\.lock（FileShare.None），拿到句柄才算拿到写权。
+       为什么不做「读锁里的 PID、判断是否陈旧、接管」：独占句柄下别的进程连读都读不到，
+       那套逻辑只会自己和自己打架；而进程退出/崩溃时 Windows 内核会自动释放句柄，
+       陈旧锁这个问题在文件句柄模型里根本不存在。
+       拿不到时返回 $null，由调用方决定「跳过本轮」还是「等 2 秒后报错」。 #>
+    param([int]$WaitSeconds = 0)
+    if ($DryRun) { return $null }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(0, $WaitSeconds))
+    while ($true) {
+        try {
+            return [IO.File]::Open($script:LockFile, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch {
+            if ((Get-Date) -ge $deadline) { return $null }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+}
+
+function Exit-StateLock {
+    param($Handle)
+    if ($Handle) { try { $Handle.Dispose() } catch { } }
 }
 
 function Format-NextHop {
@@ -835,6 +901,30 @@ function Test-GatewayReachable {
 }
 
 function Invoke-Apply {
+    <# 锁在函数边界上拿，核心逻辑一行都不用改。
+       为什么必须有锁：watch 每 30 秒一轮，用户随时可能在另一个终端 apply / setup / on。
+       两个进程同时「读表 → 算差量 → 写表 → 落盘 state」，结果就是 state 记 A、路由表是 B，
+       之后 remove / verify 全按错误的账本干活。 #>
+    param([switch]$Quiet)
+    if ($DryRun) { Invoke-ApplyCore -Quiet:$Quiet; return }
+    $lk = Enter-StateLock
+    if (-not $lk) {
+        if ($Quiet) {
+            Write-Log '另一个进程正在写路由，本轮跳过（下一轮再看）。' 'INFO'
+            return
+        }
+        # 交互命令：让一下正在跑的 watch，两秒还拿不到就明确报错，别静默不干活
+        $lk = Enter-StateLock -WaitSeconds 2
+        if (-not $lk) {
+            # 先在日志里留痕再抛：否则控制台只有一段 PowerShell 异常块，日志里一条都没有，事后无从查起
+            Write-Log '另一个进程正在写入（state\.lock 被占用），本次未改动任何路由。' 'ERROR'
+            throw '另一个进程正在写入（state\.lock 被占用），稍后重试。'
+        }
+    }
+    try { Invoke-ApplyCore -Quiet:$Quiet } finally { Exit-StateLock $lk }
+}
+
+function Invoke-ApplyCore {
     param([switch]$Quiet)
 
     $ts = Get-TailscaleState
@@ -861,20 +951,27 @@ function Invoke-Apply {
         Write-Log ("注意：ping 不通网关 {0}（ICMP 可能被禁）。若写完后国内全黑，先跑 off。" -f $v4.NextHop) 'WARN'
     }
 
-    # 防呆 1：没开 exit node 时国内流量本来就走本地，这 6115 条纯属污染路由表。
+    # 防呆 1 / R3：没开 exit node 时国内流量本来就走本地，这 6115 条纯属污染路由表。
     # 只有 Tailscale 明确在跑（读到了状态）才拦；读不到状态时只警告 ——
     # 免得把「tailscale 命令超时」误判成「没开 exit node」。
+    $forcedThisRound = $false
     if (-not $ts.ExitNodeOn) {
         if ($ts.Running) {
             if ($Force) {
-                Write-Log '当前没有启用 exit node，但指定了 -Force，仍继续写。' 'WARN'
-            } elseif ($Quiet) {
-                Write-Log '当前没有启用 exit node，本轮跳过（国内本来就是直连）。' 'WARN'
-                return
+                Write-Log '当前没有启用 exit node，但指定了 -Force，仍继续写（之后不会自动摘除）。' 'WARN'
+                $forcedThisRound = $true
             } else {
-                Write-Log '当前没有启用 exit node：国内流量本来就直连，写这 6115 条只会污染路由表。' 'ERROR'
-                Write-Log '  确实要先铺路（比如 exit node 正在重连）就加 -Force。' 'ERROR'
-                throw '没有启用 exit node，已中止（未写任何路由）。'
+                $prevSt = Get-SavedState
+                if ($prevSt -and $prevSt.forced) {
+                    # -Force 铺的路在「当前拓扑」内不被自动摘：否则用户显式要的东西被下一轮 watch 悄悄撤掉。
+                    # 记忆只活到 exit node 重新启用 / off / remove 为止（那两处会清掉 forced）。
+                    if (-not $Quiet) {
+                        Write-Log '当前没有启用 exit node，但这些路由是上次 -Force 显式铺的，保持不动（exit node 重新启用或跑 off 后自然清掉）。' 'INFO'
+                    }
+                    return
+                }
+                Invoke-PauseByExitNode -Quiet:$Quiet
+                return
             }
         } else {
             Write-Log '读不到 Tailscale 状态（服务没在跑？），无法确认 exit node；继续写，若异常先跑 off。' 'WARN'
@@ -1098,7 +1195,7 @@ function Invoke-Apply {
         $(if ($api) { '' } else { '（netsh 回退模式）' }), $wxNote) $level
     if ($bad -gt 0) { Write-Log '  有路由没写进去：多半是网关不可达或权限不足。可重跑 apply（幂等，只补差量）。' 'WARN' }
 
-    [pscustomobject]@{
+    $newState = [pscustomobject]@{
         appliedAt  = (Get-Date).ToString('o')
         uplink4    = $v4
         uplink6    = $v6
@@ -1116,7 +1213,129 @@ function Invoke-Apply {
         # 这里记空才是真状态；继续记着会让 remove 去删一批本来就不该在表里的前缀。
         extra4     = @(if ($incWx) { Get-WechatExtra IPv4 } else { @() })
         extra6     = @(if ($incWx) { Get-WechatExtra IPv6 } else { @() })
-    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $script:StateFile -Encoding utf8
+        # exit node 回来并成功写入 = 自动摘除那笔账结清了；forced 只在「-Force 顶着 exit node 关闭」时才是真
+        pausedByExitNode = $false
+        pausedAt   = $null
+        forced     = [bool]$forcedThisRound
+    }
+    Write-JsonAtomic -Path $script:StateFile -Object $newState -Depth 6
+}
+
+function Invoke-PauseByExitNode {
+    <# R3：exit node 关掉时，把「本工具自己写进去的」国内直连路由摘掉。
+       那时候国内流量本来就已经直连，留着 4310/1830 条硬件路由只是污染表；
+       exit node 回来之后 apply 会按同一份清单重写，不需要人工补。
+       安全边界两条，缺一不可：
+         ① 前缀 ∈（当前清单 ∪ state.json 记过的 extra4/extra6）
+         ② (ifIndex, nextHop) == state.json 里当初写进去的那一套
+       为什么不用「当前探测到的上行」：关 exit node 的人往往同时在换网络（家宽 ↔ 酒店），
+       我们的路由还指着旧网关，按当前上行一条都匹配不到 —— 留下的正是 v1.0.2 修过的那类失效路由。
+       Windows 路由没有名字字段（TailnetSplit-CN- 是 NRPT 规则前缀，不是路由标签），
+       所以 (接口, 下一跳) 是唯一可行的归属判据。代价：同前缀 + 同物理网关的手工路由会被一并摘掉。 #>
+    param([switch]$Quiet)
+
+    $st = Get-SavedState
+    if (-not $st -or (-not $st.uplink4 -and -not $st.uplink6)) {
+        Write-Log '没有可用的写入记录（state.json 缺失或只剩开关），不知道当初写到哪，自动摘除跳过。' 'INFO'
+        return
+    }
+
+    $incWx = Test-IncludeWechat
+    $set4 = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in @(Get-CnPrefixes IPv4 -IncludeWechat:$incWx)) { [void]$set4.Add($p) }
+    foreach ($p in @(if ($st.extra4) { @($st.extra4) } else { @() })) { [void]$set4.Add($p) }
+    $set6 = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx)) { [void]$set6.Add($p) }
+    foreach ($p in @(if ($st.extra6) { @($st.extra6) } else { @() })) { [void]$set6.Add($p) }
+
+    $api  = Get-RouteApi
+    $n4 = 0; $n6 = 0
+    $cmds = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($fam in @('IPv4', 'IPv6')) {
+        $up  = if ($fam -eq 'IPv4') { $st.uplink4 } else { $st.uplink6 }
+        $set = if ($fam -eq 'IPv4') { $set4 } else { $set6 }
+        if (-not $up -or $set.Count -eq 0) { continue }
+        $ifIdx = [int]$up.IfIndex
+        $hop   = Format-NextHop $up.NextHop
+
+        if ($api) {
+            $hit = [System.Collections.Generic.List[string]]::new()
+            foreach ($row in $api::Dump($fam)) {
+                $f = $row.Split('|')
+                if ($f.Count -lt 4) { continue }
+                if ([int]$f[1] -ne $ifIdx) { continue }
+                if ((Format-NextHop $f[2]) -ne $hop) { continue }
+                if (-not $set.Contains($f[0])) { continue }
+                [void]$hit.Add($f[0])
+            }
+            if ($hit.Count -eq 0) { continue }
+            if ($DryRun) {
+                Write-Log ("[dry-run] exit node 关闭：将摘除 {0}（if {1} gw {2}）{3} 条" -f $fam, $ifIdx, $hop, $hit.Count)
+                if ($fam -eq 'IPv4') { $n4 += $hit.Count } else { $n6 += $hit.Count }
+                continue
+            }
+            $msg = ''
+            $n = $api::DeleteMany($hit.ToArray(), $fam, $ifIdx, $hop, [ref]$msg)
+            Write-Log ("  摘除 {0}（if {1} gw {2}）：{3}" -f $fam, $ifIdx, $hop, $msg)
+            if ($fam -eq 'IPv4') { $n4 += $n } else { $n6 += $n }
+        } else {
+            $table = Get-RouteTable $fam
+            $hit = @($set | Where-Object {
+                $r = $table[$_]
+                $r -and [int]$r.IfIndex -eq $ifIdx -and (Format-NextHop $r.NextHop) -eq $hop
+            })
+            if ($hit.Count -eq 0) { continue }
+            if ($DryRun) {
+                Write-Log ("[dry-run] exit node 关闭：将摘除 {0}（if {1} gw {2}）{3} 条（netsh 回退模式）" -f $fam, $ifIdx, $hop, $hit.Count)
+                if ($fam -eq 'IPv4') { $n4 += $hit.Count } else { $n6 += $hit.Count }
+                continue
+            }
+            $cmds.Add(('interface {0}' -f $fam.ToLowerInvariant()))
+            foreach ($p in $hit) {
+                $r = $table[$p]
+                $cmds.Add(('delete route prefix={0} interface={1} nexthop={2} store=active' -f $p, $r.IfIndex, (Format-NextHop $r.NextHop)))
+            }
+            if ($fam -eq 'IPv4') { $n4 += $hit.Count } else { $n6 += $hit.Count }
+        }
+    }
+
+    if ($DryRun) { return }
+    if ($cmds.Count -gt 0) { Invoke-NetshRoutes -Commands $cmds.ToArray() }
+
+    if ($n4 + $n6 -gt 0) {
+        Write-Log ("exit node 已关闭：摘除本工具的国内路由 IPv4 {0} 条 / IPv6 {1} 条（exit node 重新启用后 apply 会自动重写）" -f $n4, $n6) `
+            $(if ($Quiet) { 'INFO' } else { 'WARN' })
+    } else {
+        Write-Log 'exit node 已关闭：表里没有本工具写入的国内路由，无需摘除。' 'INFO'
+    }
+
+    # 已经是「exit node 关闭 + 已摘干净」的状态：不重复记账。
+    # 否则每跑一次 apply 都会重写 state 并把 pausedAt 刷成当前时间，status 里「已于 X 摘除」的时间会一直漂移，
+    # 「什么时候摘的」这个信息就废了。
+    if ($st.pausedByExitNode -and ($n4 + $n6) -eq 0) { return }
+
+    # 记账：pausedByExitNode 让 status / 下一次 apply 知道「这些路由是自动摘的，不是我消失了」。
+    # uplink4/6 与 extra4/6 必须留着 —— exit node 回来重写时不用重新猜当初写到哪块网卡。
+    # pausedAt 保留第一次摘除的时间：中间补删残余路由不该改写它。
+    $pausedAt = if ($st.pausedByExitNode -and $st.pausedAt) { $st.pausedAt } else { (Get-Date).ToString('o') }
+    $newState = [pscustomobject]@{
+        includeWechat    = [bool]$incWx
+        pausedByExitNode = $true
+        pausedAt         = $pausedAt
+        forced           = $false
+        uplink4          = $st.uplink4
+        uplink6          = $st.uplink6
+        extra4           = @(if ($st.extra4) { @($st.extra4) } else { @() })
+        extra6           = @(if ($st.extra6) { @($st.extra6) } else { @() })
+        appliedAt        = $st.appliedAt
+        total4           = 0
+        total6           = 0
+        verified4        = 0
+        verified6        = 0
+        mode             = 'paused-by-exit-node'
+    }
+    Write-JsonAtomic -Path $script:StateFile -Object $newState -Depth 6
 }
 
 function Get-SampleAddress {
@@ -1135,6 +1354,17 @@ function Get-SampleAddress {
 }
 
 function Invoke-Remove {
+    <# 摘路由同样要独占写权：和 watch 里的 apply 撞上时，一边删一边补是纯粹的内耗。 #>
+    if ($DryRun) { Invoke-RemoveCore; return }
+    $lk = Enter-StateLock -WaitSeconds 3
+    if (-not $lk) {
+        Write-Log '另一个进程正在写入（state\.lock 被占用），本次未改动任何路由。' 'ERROR'
+        throw '另一个进程正在写入（state\.lock 被占用），稍后重试。'
+    }
+    try { Invoke-RemoveCore } finally { Exit-StateLock $lk }
+}
+
+function Invoke-RemoveCore {
     $state = $null
     if (Test-Path -LiteralPath $script:StateFile) { $state = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json }
 
@@ -1242,8 +1472,8 @@ function Invoke-Remove {
     # off / remove 之后 uplink / appliedAt / extra 都必须消失（否则下次 apply 会拿旧上行去比对），
     # 但 -IncludeWechat 是用户的配置选择，不是运行时状态，删了就得每次重新敲一遍。
     $keepWx = Test-IncludeWechat
-    @{ includeWechat = [bool]$keepWx; clearedAt = (Get-Date).ToString('o') } |
-        ConvertTo-Json | Set-Content -LiteralPath $script:StateFile -Encoding utf8
+    Write-JsonAtomic -Path $script:StateFile -Depth 4 `
+        -Object ([pscustomobject]@{ includeWechat = [bool]$keepWx; clearedAt = (Get-Date).ToString('o') })
 }
 
 # ---------------------------------------------------------------- 总开关 / 回滚
@@ -1317,6 +1547,17 @@ function Show-Status {
     if ($pauseInfo) {
         $pauseAt = if ($pauseInfo.at -is [datetime]) { $pauseInfo.at.ToString('yyyy-MM-dd HH:mm:ss') } else { $pauseInfo.at }
         Write-Host ("  停用时间/原因  : {0} / {1}" -f $pauseAt, $pauseInfo.reason)
+    }
+    # R3：exit node 关闭导致的「自动摘除」是环境派生状态，不是用户意图（PAUSED 才是），
+    # 所以只在没 PAUSED 时显示，并且写清楚恢复条件 —— 否则用户只会看到「国内路由 0/4310」以为工具坏了。
+    if (-not (Test-Paused)) {
+        $stInfo = Get-SavedState
+        if ($stInfo -and $stInfo.forced) {
+            Write-Host '  暂停原因       : exit node 未启用，但路由是 -Force 显式铺的（保持不动）' -ForegroundColor Yellow
+        } elseif ($stInfo -and $stInfo.pausedByExitNode) {
+            $pAt = if ($stInfo.pausedAt) { ([datetime]$stInfo.pausedAt).ToString('yyyy-MM-dd HH:mm:ss') } else { '未知时间' }
+            Write-Host ("  暂停原因       : exit node 未启用，{0} 已自动摘除国内路由（重新启用 exit node 后自动恢复）" -f $pAt) -ForegroundColor Yellow
+        }
     }
     $taskDesc = if ($task) { "已注册（$($task.State)）" }
                 elseif ($taskOnDisk) { '已注册（SYSTEM 任务，普通权限看不到详情）' }
@@ -2202,13 +2443,14 @@ function Save-DnsBackup {
         $cur = @((Get-DnsClientServerAddress -InterfaceIndex $Uplink.IfIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
         $corp = $true
         try { $corp = [bool](& tailscale debug prefs 2>$null | ConvertFrom-Json).CorpDNS } catch { }
-        [pscustomobject]@{
+        $backup = [pscustomobject]@{
             ifIndex         = [int]$Uplink.IfIndex
             alias           = $Uplink.Alias
             serverAddresses = $cur
             corpDns         = $corp
             savedAt         = (Get-Date).ToString('o')
-        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:DnsBackupFile -Encoding utf8
+        }
+        Write-JsonAtomic -Path $script:DnsBackupFile -Object $backup -Depth 4
         $mode = if ($corp) { 'Tailscale 接管中' } else { '原本就不接管' }
         Write-Log ("已备份原 DNS：{0}（{1}，{2}）" -f ($cur -join ', '), $mode, $Uplink.Alias)
     } catch {
@@ -2455,6 +2697,8 @@ function Show-Help {
     Write-Host '    apply            只写路由（幂等；killswitch 在拦会自动解锁）' -ForegroundColor $w
     Write-Host '    remove           摘掉路由，回到基线' -ForegroundColor $w
     Write-Host '    off / on         暂停 / 恢复（暂停后 watch 空转，不写任何路由）' -ForegroundColor $w
+    Write-Host '    ※ exit node 关掉时，本工具会把自己的国内路由自动摘掉，等 exit node 回来再写回；' -ForegroundColor DarkGray
+    Write-Host '      要在 exit node 关闭期间照样铺路，用 apply -Force（这次会话内不会自动摘）。' -ForegroundColor DarkGray
     Write-Host '    panic            紧急：停 Tailscale 服务，瞬时回到未分流状态' -ForegroundColor $w
     Write-Host '    unlock / lock    手动结束 killswitch 子进程 / 重启 Tailscale 让它回来' -ForegroundColor $w
     Write-Host ''
@@ -2475,7 +2719,7 @@ function Show-Help {
 
     Write-Host '  【通用开关】' -ForegroundColor $c
     Write-Host '    -DryRun                 只打印计划，不改系统' -ForegroundColor $w
-    Write-Host '    -Force                  明知 killswitch 在拦也硬写路由' -ForegroundColor $w
+    Write-Host '    -Force                  明知 killswitch 在拦、或 exit node 关闭，也硬写路由（且不自动摘）' -ForegroundColor $w
     Write-Host '    -NoProbe                verify 时跳过发 HTTP 请求那一步' -ForegroundColor $w
     Write-Host '    -SampleN 200            verify 覆盖对账抽样条数（族间按清单比例分配，族内按掩码分层等距取）' -ForegroundColor $w
     Write-Host '    -Full                   verify 覆盖对账改全量核对（实测 6140 条约 1.7 秒）' -ForegroundColor $w

@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## v1.2.0 — 2026-12-22
+
+**行为变更：exit node 关掉时自动摘除本工具的国内路由；`state` 改为单写者 + 原子写**
+
+- **exit node 关闭 → 自动摘路由（R3）**：以前是「拒绝执行 / `-Quiet` 只警告」，结果是用户关了 exit node（或先关分流再关节点）后，4310 条 IPv4 + 1830 条 IPv6 硬件路由一直留在表里。现在 `apply` / `watch` 会主动摘掉它们，`state.json` 记 `pausedByExitNode` / `pausedAt`，`status` 显示「暂停原因」，exit node 重新启用后自动写回。安全边界两条缺一不可：前缀 ∈（当前清单 ∪ `state.json` 记过的 `extra4/extra6`），且 `(ifIndex, nextHop)` 与 `state.json` 记录一致 —— 不能用「当前探测到的上行」匹配，因为关节点的人往往同时在换网络，那样一条也删不到（v1.0.2 修的就是这类失效路由）。`-Force` 仍可强制铺路，且这条记忆只在当前拓扑内有效（exit node 回来 / `off` / `remove` 即清）。手动 `PAUSED` 优先级最高：它存在时 R3 完全空转，绝不改写。
+- **单写者锁（R4a）**：`apply` / `remove` 期间独占打开 `state\.lock`（`FileShare.None`）。`watch` 抢不到只记一行 INFO 跳过本轮，交互命令等 2 秒后明确报错。不做「读锁里的 PID 判断陈旧锁」——独占句柄下别的进程连读都读不到，而进程退出时 Windows 内核自动释放句柄，这个问题在文件句柄模型里不存在。锁文件不删除（删-重建会产生竞态）。
+- **原子写（R4b）**：`state.json`（apply / remove / exit node 暂停）、`PAUSED`、`dns-backup.json` 收口到同一个 helper：写同目录临时文件 → 一步替换（pwsh 7 用 3 参 `File.Move`，5.1 用 `File.Replace`；网络盘/跨卷降级为「删旧 + 改名」并 `WARN`）。并发跑 `status` / `verify` 不会再读到半截 JSON。
+- **`-Force` 语义扩展**：从「明知 killswitch 在拦也硬写」扩展为「exit node 关着也硬写，且不被自动摘」。
+- **实测**（本机 Win11）：关 exit node 后 `apply` 摘除 IPv4 4310 / IPv6 1830 条、`state` 记账正确、`status` 显示暂停原因；开回 exit node 后自动写回 4310/1830（写入 1.3 s、核对 0 失败）；`off` / `on` 全链路 1047 次并发读 `state.json` 0 次解析失败；锁占用时 `apply` 等待 2 秒后报错、释放后正常。
+
 ## v1.1.2 — 2026-12-22
 
 **可信度：`verify` 新增「覆盖对账」，`status` 新增 watch 心跳**

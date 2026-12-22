@@ -62,6 +62,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 - **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
 - **`task-install` 会锁定当前上行网卡**：多网卡机器上防止 SYSTEM 环境挑到没插线的那块。锁定的网卡一旦不可用（笔记本从酒店 Wi-Fi 换到公司有线、或手动关了 Wi-Fi），`watch` 会自动回退探测别的网卡并提示一次，换回来也会自动切回 —— 不必急着重装任务。
 - **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾；`status` 出现「N 条存在但下一跳过期」就是这个信号。换了脚本文件之后要让它生效，**重跑一次 `task-install` 就行**（它会结束旧 `watch` 进程再由任务拉起新的；只改文件不重装的话，内存里那个进程还是旧代码，直到重启机器）。
+- **关掉 exit node 会自动摘路由**：没开 exit node 时国内本来就走本地，本工具会把自己写进去的那 6k 条摘掉（`apply` 立即，`watch` 一轮内），`status` 显示「暂停原因」，exit node 回来再自动写回。这是唯一会主动删系统路由的状态，认领判据是「前缀 + (网卡, 下一跳)」，代价与边界见第九节第 6 条。
 
 > **读法建议**：「一～四」是结论、数据流、上手、命令表；「五、DNS」解释为什么默认不做分域；「九～十一」是限制与实测证据；「十二」是排错与还原；「十五」是性能优化过程。只想用的话，前四节加十二节够了。
 
@@ -187,7 +188,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | --- | --- |
 | 忘了 unlock，直接 `apply` | 自动解锁后继续写，不报错。日志里有一行 `检测到 killswitch 拦截…自动解锁后再写路由` |
 | 只写路由、没做 DNS 分域 | 默认就是这个状态：`apply` 会提示国内域名解析到海外边缘（主动取舍，不是故障） |
-| 没开 exit node 就跑 `apply` | 直接拒绝并说明原因（写了也是污染路由表），`-Force` 可越过 |
+| 没开 exit node 就跑 `apply`，或者关着分流就把 exit node 关了 | 自动把本工具写进去的国内路由摘掉（`PAUSED` 手动停用时另当别论，它优先且不被改写），exit node 回来再自动写回；`status` 会显示一行「暂停原因：exit node 未启用…」。确实要在 exit node 关闭期间铺路，用 `apply -Force` |
 
 `setup` 完成后 `verify` 的期望输出（节选）：
 
@@ -219,7 +220,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | --- | --- |
 | 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | 国内域名被解析到海外边缘，请求实际走了 exit node。默认不分域时这是正常现象；要国内解析就显式跑 `dns-domestic` |
 | 路由全绿、物理链路自检 `ok`、国内 IP 是家宽 | 这才是配置成功的状态 |
-| 路由一条没写、日志说「没有启用 exit node」 | 当前根本没设 exit node，分流没有对象；先 `tailscale up --exit-node=<节点>` |
+| 路由一条没写、日志说「exit node 已关闭：摘除本工具的国内路由」 | 这是正常的自动摘除：没开 exit node 时国内本来就走本地，留着 6k 条只是污染路由表。开回 exit node 后 `watch` 会自动写回（也可手动 `apply`） |
 
 
 
@@ -232,17 +233,17 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | 命令                             | 需要管理员 | 作用                                                          |
 | ------------------------------ | ----- | ----------------------------------------------------------- |
 | `help`                         | 否     | 用法总览：最常用三条、按用途分组的全部命令、通用开关、三个必须知道的坑                     |
-| `status`                       | 否     | 出口节点 / 上行网卡 / killswitch / 已写路由数 / watch 心跳 / 清单时间 / 最近 3 条告警            |
+| `status`                       | 否     | 出口节点 / 上行网卡 / killswitch / 已写路由数 / watch 心跳 / 暂停原因 / 清单时间 / 最近 3 条告警            |
 | `verify`                       | 否     | 五段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定 → 覆盖对账（内核最终选的是不是我们写的那条）      |
 | `verify -NoProbe`              | 否     | 同上，但跳过发请求那一步，只看路由命中（快）                                      |
 | `log`                          | 否     | 看日志尾部，WARN/ERROR 上色（`-Lines 120` 控制行数）                      |
 | `setup`                        | 是     | 一条走完：前提检查 → 写路由（killswitch 自动处理、自动解锁）。DNS 分域默认不做 |
-| `apply`                        | 是     | 按差量写入国内路由（`store=active`，不污染持久路由表）。检测到 killswitch 会先自动解锁再写 |
+| `apply`                        | 是     | 按差量写入国内路由（`store=active`，不污染持久路由表）。检测到 killswitch 会先自动解锁再写；exit node 关着则改为「摘除本工具的路由」（`-Force` 可强制铺路） |
 | `on`                           | 是     | 总开关置 on：清掉 `PAUSED` 标记并写入路由                                 |
 | `off`                          | 是     | 总开关置 off：写 `PAUSED` 标记 + 摘除全部国内路由（watch 之后空转，不会偷偷写回）        |
 | `panic`                        | 是     | 紧急还原：先停 Tailscale 服务（瞬时回到全网直连），再清路由。见第十二节                   |
 | `remove`                       | 是     | 摘掉本工具写入的路由                                                  |
-| `watch`                        | 是     | 常驻：网卡 / 网关 /exit node / 清单变化时自动重算（`-IntervalSeconds` 默认 30） |
+| `watch`                        | 是     | 常驻：网卡 / 网关 /exit node / 清单变化时自动重算（`-IntervalSeconds` 默认 30）；exit node 关掉时自动摘除本工具的路由 |
 | `unlock`                       | 是     | 结束 `tailscaled.exe /firewall` 子进程，临时关掉 killswitch，并自检是否成功   |
 | `lock`                         | 是     | 重启 Tailscale 服务，恢复 killswitch                               |
 | `dns-domestic`                 | 是     | ⚠ 可选：按 `data/cn-domains.txt` 给国内域名后缀加 NRPT（走国内解析器）。写入前预检 `223.5.5.5`，不通即拒绝。**有单点风险，见第五节** |
@@ -251,7 +252,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 > **`Get-ScheduledTask` 查不到 `TailnetSplit` ≠ 没装上。** 该任务以 SYSTEM 身份运行，任务计划程序给它的安全描述符只包含 SYSTEM 与 Administrators；普通权限下 `Get-ScheduledTask` 返回空、`schtasks /query` 直接 `Access is denied`。用 `schtasks /create /ru SYSTEM` 建的对照任务表现完全一样，属系统既有行为。确认装没装看 `status`（判据是 `C:\Windows\System32\Tasks\TailnetSplit` 是否落盘），或在管理员终端打开 `taskschd.msc`。
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-IncludeWechat`（**可选**：把 `data/wechat-extra-*.txt` 的微信/公众号补充网段并入清单，默认不启用，见 5.8 节）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）、`-SampleN 200` / `-Full` / `-Strict`（只作用于 `verify` 的覆盖对账：抽样条数 / 全量核对 / 有冲突时返回非 0）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在、或 exit node 关着，也硬写路由；这样写进去的路由不会被自动摘）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-IncludeWechat`（**可选**：把 `data/wechat-extra-*.txt` 的微信/公众号补充网段并入清单，默认不启用，见 5.8 节）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）、`-SampleN 200` / `-Full` / `-Strict`（只作用于 `verify` 的覆盖对账：抽样条数 / 全量核对 / 有冲突时返回非 0）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 
@@ -495,6 +496,8 @@ state\                      运行状态、日志、编译产物（已在 .gitig
 
 5. 名单是**国家级 IPv4/IPv6 段**，不含「国内 CDN 的海外边缘」这类跨域场景 —— 那种情况最终仍取决于 DNS（见第五节）。
 
+6. **自动摘路由按「前缀 + (网卡, 下一跳)」认领**：Windows 路由没有名字字段（`TailnetSplit-CN-` 是 NRPT 规则前缀，不是路由标签），所以归属判据只能是「前缀在我们清单里，且接口 / 下一跳与 `state.json` 记录一致」。副作用是：你若手写过「同一个国内前缀、又指向同一个物理网关」的路由，exit node 关闭时会被一并摘掉；前缀相同但网关不同的不受影响。同理，`state.json` 被删除后工具不知道当初写到哪，自动摘除会跳过并记一行 INFO（不猜、不乱删）。
+
 ## 十、实测记录（2026-12-19，Win11 测试机）
 
 
@@ -653,6 +656,10 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 `status` 里还有一行 **watch 心跳**：`12s 前（PID 16036，间隔 30s，第 118 轮）`。它回答的是「常驻进程还活着吗」——「任务已注册」只说明有东西会被拉起，卡死、被结束、空转都看不出来。心跳由 `watch` 每轮自己写进 `state\heartbeat.json`（几十字节，独立于 `state.json`，不参与锁竞争）。超过 `3 × 间隔`（默认 90 秒）显示黄色「心跳停滞」，超过 `10 × 间隔` 变红并给出重启命令；文件不存在则提示「无心跳（旧版本…）」，不报错。
 
+`state.json` 旁边还有一行 **暂停原因**：exit node 被关掉后，本工具会把自己的国内路由摘掉并记账，这里显示「exit node 未启用，…已自动摘除国内路由（重新启用 exit node 后自动恢复）」。它只在总开关是 `on` 时出现 —— `PAUSED` 是用户意图，优先级更高，那种情况下只显示「停用时间/原因」。
+
+`state.json` / `PAUSED` / `dns-backup.json` 都按「同目录临时文件 → 一步替换」写入，所以并发跑 `status` / `verify` 不会读到半截 JSON；`apply` / `remove` 执行期间独占 `state\.lock`，watch 与手动命令不会同时改路由表和账本（watch 抢不到只记一行 INFO 并跳过本轮）。
+
 `log`**&#x20;—— 直接看日志尾部**
 
 `tailnetsplit.ps1 log`（默认 40 行），`log -Lines 120` 看更多。`[WARN]` 黄色、`[ERROR]` 红色，扫一遍就知道发生过什么。
@@ -664,8 +671,9 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 | 文件                   | 内容                                                        |
 | -------------------- | --------------------------------------------------------- |
 | `tailnetsplit.log`   | 全部动作日志，一行一条，带时间戳和级别                                       |
-| `state.json`         | 上次 apply 的结构化结果：上行、计划 / 实际写入条数、核对通过数、耗时、`mode`（api/netsh） |
+| `state.json`         | 上次 apply 的结构化结果：上行、计划 / 实际写入条数、核对通过数、耗时、`mode`（api/netsh）、`pausedByExitNode` / `pausedAt` / `forced`（exit node 自动摘除的记账） |
 | `PAUSED`             | 存在即表示总开关已 off                                             |
+| `.lock`              | 0 字节单写者锁：`apply` / `remove` 期间独占打开，别的写者（含 `watch`）拿不到就跳过本轮；进程退出时由内核自动释放，不需要、也不应该删它 |
 | `heartbeat.json`     | `watch` 每轮覆盖写一次：时间、PID、间隔、轮次、版本；`status` 用它判断常驻进程是否还活着 |
 | `TsRouteApi.ps7.dll` | C# 编译缓存，删掉只会触发一次 2.6 秒重编译                                 |
 
