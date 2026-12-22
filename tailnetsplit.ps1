@@ -122,7 +122,7 @@ $script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
 # 单写者锁。存在感极低（0 字节、进程退出由内核自动释放），但它是「路由表 + state.json
 # 只能有一个写者」的唯一屏障。绝不删除这个文件：删了再建会引入删-重建竞态。
 $script:LockFile  = Join-Path $StateDir '.lock'
-$script:Version = '1.2.0'
+$script:Version = '1.2.1'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -611,80 +611,187 @@ function Test-EgressBypass {
     [pscustomobject]@{ State = $first.State; Detail = $first.Detail; Source = $src }
 }
 
+function Get-UrlBodyV4 {
+    <# 只在 IPv4 上取一个 URL 的响应体。
+       为什么不用 HttpClient：本机常有公网 IPv6，HttpClient 会优先 AAAA，
+       于是「测出口」测到的是 IPv6 那条路 —— 而 tailnetsplit 分的是 IPv4 路由，
+       IPv6 默认路由我们从没碰过。端点又多是双栈，回一串 v6 地址，
+       旧正则只认 IPv4，结论就成了「没有出口」，纯属自欺。
+       这里把 socket 直接绑成 InterNetwork；TLS 仍按原域名做 SNI 与证书校验，安全不打折。
+       顺带保住 10013（WSAEACCES）这个错误码 —— killswitch 拦截靠它认。 #>
+    param([string]$Url, [int]$TimeoutMs = 4000)
+
+    $u = [Uri]$Url
+    $hostName = $u.Host
+    $port = if ($u.Port -gt 0) { $u.Port } elseif ($u.Scheme -eq 'https') { 443 } else { 80 }
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $sock = [System.Net.Sockets.Socket]::new([System.Net.Sockets.AddressFamily]::InterNetwork,
+        [System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp)
+    try {
+        # 解析也放在 try 里：断网 / DNS 挂掉时这里会抛，函数应该自己兜成 Ok=$false，
+        # 不能指望调用方替它接异常
+        $addrs = @([System.Net.Dns]::GetHostAddresses($hostName) | Where-Object { $_.AddressFamily -eq 'InterNetwork' })
+        # 只有 AAAA 的端点：这是「端点选错了」，不是网络不通，要区分开
+        if ($addrs.Count -eq 0) { throw [System.Net.Sockets.SocketException]::new(11001) }
+        # 用 BeginConnect/WaitOne 而不是 ConnectAsync：.NET Framework（PS 5.1）没有
+        # ConnectAsync(IPAddress, int) 这个重载，只有 EndPoint 版本
+        $ar = $sock.BeginConnect([System.Net.IPEndPoint]::new($addrs[0], $port), $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            throw [TimeoutException]::new(('连接 {0}:{1} 超时（{2} ms）' -f $addrs[0], $port, $TimeoutMs))
+        }
+        $sock.EndConnect($ar)
+        $stream = [System.Net.Sockets.NetworkStream]::new($sock, $true)
+        $stream.ReadTimeout = $TimeoutMs
+        $stream.WriteTimeout = $TimeoutMs
+        if ($u.Scheme -eq 'https') {
+            $ssl = [System.Net.Security.SslStream]::new($stream, $false)
+            $ssl.ReadTimeout = $TimeoutMs
+            $ssl.WriteTimeout = $TimeoutMs
+            $ssl.AuthenticateAsClient($hostName)
+            $stream = $ssl
+        }
+        $path = if ($u.PathAndQuery) { $u.PathAndQuery } else { '/' }
+        $req = "GET $path HTTP/1.1`r`nHost: $hostName`r`nUser-Agent: TailnetSplit (verify)`r`n" +
+               "Accept: */*`r`nConnection: close`r`n`r`n"
+        $bytes = [Text.Encoding]::ASCII.GetBytes($req)
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+
+        $mem = New-Object System.IO.MemoryStream
+        $buf = New-Object byte[] 4096
+        while ($true) {
+            $n = $stream.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $mem.Write($buf, 0, $n)
+        }
+        $raw = $mem.ToArray()
+        $sw.Stop()
+
+        # 拆头 / 体：头是 ASCII，体可能 chunked，按字节处理
+        $sep = -1
+        $scan = [Math]::Min($raw.Length - 3, 65536)
+        for ($i = 0; $i -lt $scan; $i++) {
+            if ($raw[$i] -eq 13 -and $raw[$i + 1] -eq 10 -and $raw[$i + 2] -eq 13 -and $raw[$i + 3] -eq 10) { $sep = $i; break }
+        }
+        if ($sep -lt 0) { throw [InvalidOperationException]::new('响应里找不到 HTTP 头结束标记') }
+        $head = [Text.Encoding]::ASCII.GetString($raw, 0, $sep)
+        if ($head -match '^HTTP/\d\.\d\s+(\d{3})') {
+            $code = [int]$Matches[1]
+            # 3xx 不跟随：端点都是直连回显服务，真跳了说明这个端点不该再用，
+            # 把 Location 一起报出来比闷头跟一根更省事（跟随还要判断「跟到哪去了」）
+            if ($code -ge 300 -and $code -lt 400) {
+                $loc = ''
+                if ($head -match '(?im)^Location:\s*(\S+)') { $loc = ' → ' + $Matches[1] }
+                throw [InvalidOperationException]::new(('HTTP {0} 重定向{1}（端点不再直连，已跳过）' -f $code, $loc))
+            }
+            if ($code -ge 400) { throw [InvalidOperationException]::new(('HTTP {0}' -f $code)) }
+        }
+        # 没发 Accept-Encoding，正常端点不会压缩；真压了就是乱码，宁可明确报端点不可用
+        if ($head -match '(?im)^Content-Encoding:\s*(?!identity)(\S+)') {
+            throw [InvalidOperationException]::new(('端点回了 {0} 压缩体（未按约定返回纯文本）' -f $Matches[1]))
+        }
+        # 注意 New-Object 的第二个位置参数不是表达式，写成 New-Object byte[] [Math]::Max(...)
+        # 会被当成参数列表解析（报 op_Subtraction 这种莫名其妙的错），先算好长度再建
+        $bodyLen = [Math]::Max(0, $raw.Length - $sep - 4)
+        $bodyBytes = New-Object byte[] $bodyLen
+        if ($bodyLen -gt 0) { [Array]::Copy($raw, $sep + 4, $bodyBytes, 0, $bodyLen) }
+        if ($head -match '(?im)^Transfer-Encoding:\s*chunked') {
+            $out = New-Object System.IO.MemoryStream
+            $pos = 0
+            while ($pos -lt $bodyBytes.Length) {
+                $eol = -1
+                $lim = [Math]::Min($pos + 64, $bodyBytes.Length - 1)
+                for ($i = $pos; $i -lt $lim; $i++) {
+                    if ($bodyBytes[$i] -eq 13 -and $bodyBytes[$i + 1] -eq 10) { $eol = $i; break }
+                }
+                if ($eol -lt 0) { break }
+                $lenTxt = [Text.Encoding]::ASCII.GetString($bodyBytes, $pos, $eol - $pos).Split(';')[0].Trim()
+                $len = 0
+                if (-not [int]::TryParse($lenTxt, [System.Globalization.NumberStyles]::HexNumber, $null, [ref]$len)) { break }
+                $pos = $eol + 2
+                if ($len -le 0) { break }
+                if ($pos + $len -gt $bodyBytes.Length) { $len = $bodyBytes.Length - $pos }
+                if ($len -gt 0) { $out.Write($bodyBytes, $pos, $len) }
+                $pos += $len + 2
+            }
+            $bodyBytes = $out.ToArray()
+        }
+        return [pscustomobject]@{
+            Ok    = $true
+            Body  = [Text.Encoding]::UTF8.GetString($bodyBytes)
+            Ms    = [int]$sw.Elapsed.TotalMilliseconds
+            Error = ''
+        }
+    } catch {
+        $sw.Stop()
+        $e = $_.Exception
+        while ($e.InnerException) { $e = $e.InnerException }
+        $msg = $e.Message
+        $code = 0
+        if ($e -is [System.Net.Sockets.SocketException]) { $code = $e.NativeErrorCode }
+        # 10013 = WSAEACCES：tailscaled 的 WFP 规则按这个码拦物理链路
+        if ($code -eq 10013 -or $msg -match '10013|forbidden by its access permissions') { $msg = 'blocked — ' + $msg }
+        return [pscustomobject]@{ Ok = $false; Body = ''; Ms = [int]$sw.Elapsed.TotalMilliseconds; Error = $msg }
+    } finally {
+        if ($sock) { $sock.Dispose() }
+    }
+}
+
 function Get-PublicEgress {
     <# 实测「从这个方向出去，公网看到的是谁」。
        刻意不绑源地址：让内核按路由表决定，测出来的才是真实结果。
          国内方向 -> 打国内 IP 上的查询服务 -> 命中国内路由 -> 物理链路
          海外方向 -> 打海外查询服务         -> 走默认路由   -> exit node
-       系统代理一律关掉：代理会改写出站，看到的就不是真实出口了。 #>
+       探针一律走 IPv4（Get-UrlBodyV4）：分流分的是 IPv4 路由，IPv6 默认路由我们从没碰过，
+       拿 IPv6 的出口 IP 判「exit node 有没有接管」，结论必然是错的。
+       端点按「先 A-only、后双栈」排，双栈的只在前面都失败时兜底。 #>
     param([ValidateSet('Domestic', 'Foreign')][string]$Kind, [int]$TimeoutMs = 4000)
 
     $uris = if ($Kind -eq 'Domestic') {
-        # ip.3322.net 放前面：myip.ipip.net 走 CDN，实测会解析到境外节点（139.162.x），
-        # 那样这个「国内」探针其实是从 exit node 出去的，结论会误导。
+        # ip.3322.net：A-only 的老回显服务（实测 700ms 上下），当主力。
+        # myip.ipip.net 是双栈、走 CDN，实测解析可能落到境外节点，只能排第二当备用 ——
+        # 排第一时这个「国内」探针会从 exit node 出去，结论自相矛盾。
         @('http://ip.3322.net', 'https://myip.ipip.net')
     } else {
-        @('https://api.ipify.org', 'https://ifconfig.me/ip')
+        # ipv4.icanhazip.com 只有 A 记录，天然不可能走 IPv6；api.ipify.org 也是 A-only，
+        # 但国内直连实测被重置，只当第二顺位；ifconfig.me 双栈，垫底。
+        @('https://ipv4.icanhazip.com', 'https://api.ipify.org', 'https://ifconfig.me/ip')
     }
 
-    # Windows PowerShell 5.1（.NET Framework）默认不加载 System.Net.Http，直接引用会报
-    # 「Unable to find type [System.Net.Http.HttpClientHandler]」。显式加载一次即可（幂等）。
-    if ($PSVersionTable.PSVersion.Major -lt 6) {
-        Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
-    }
-
-    # 5.1 的 .NET Framework 默认可能不带 TLS 1.2，https 端点会直接失败
-    try {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor `
-            [System.Net.SecurityProtocolType]::Tls12
-    } catch { }
-
-    $lastErr = '没有可用的查询端点'
+    $errs = New-Object System.Collections.Generic.List[string]
     foreach ($u in $uris) {
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $handler = $null
-        $client  = $null
+        $r = $null
         try {
-            $handler = [System.Net.Http.HttpClientHandler]::new()
-            $handler.UseProxy = $false
-            $handler.AllowAutoRedirect = $true
-            $client = [System.Net.Http.HttpClient]::new($handler)
-            $client.Timeout = [TimeSpan]::FromMilliseconds($TimeoutMs)
-            [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'TailnetSplit/1.0 (verify)')
-            $body = $client.GetStringAsync($u).GetAwaiter().GetResult()
-            $sw.Stop()
-            if ($body -match '((?:\d{1,3}\.){3}\d{1,3})') {
-                return [pscustomobject]@{
-                    Kind  = $Kind
-                    Ok    = $true
-                    Ip    = $Matches[1]
-                    Via   = $u
-                    Ms    = [int]$sw.Elapsed.TotalMilliseconds
-                    Error = ''
-                }
-            }
-            $t = ($body -replace '\s+', ' ').Trim()
-            if ($t.Length -gt 60) { $t = $t.Substring(0, 60) }
-            $lastErr = '返回里没有 IPv4，内容是：' + $t
+            $r = Get-UrlBodyV4 -Url $u -TimeoutMs $TimeoutMs
         } catch {
-            $sw.Stop()
-            $e = $_.Exception
-            while ($e.InnerException) { $e = $e.InnerException }
-            $lastErr = $e.Message
-            # 被 WFP 拦了：换端点也是同样结果，不必再等一个超时
-            if ($lastErr -match 'forbidden by its access permissions|10013') {
-                return [pscustomobject]@{
-                    Kind = $Kind; Ok = $false; Ip = ''; Via = $u
-                    Ms = [int]$sw.Elapsed.TotalMilliseconds; Error = 'blocked — ' + $lastErr
-                }
+            $errs.Add(('{0}: {1}' -f $u, $_.Exception.Message))
+            continue
+        }
+        if (-not $r.Ok) {
+            $errs.Add(('{0}: {1}' -f $u, $r.Error))
+            # 被 WFP 拦了：换端点也是同样结果，不必再等一串超时
+            if ($r.Error -like 'blocked*') { break }
+            continue
+        }
+        if ($r.Body -match '((?:\d{1,3}\.){3}\d{1,3})') {
+            return [pscustomobject]@{
+                Kind = $Kind; Ok = $true; Ip = $Matches[1]; Via = $u
+                Ms = $r.Ms; Error = ''
             }
-        } finally {
-            if ($client)  { $client.Dispose() }
-            if ($handler) { $handler.Dispose() }
+        }
+        $t = ($r.Body -replace '\s+', ' ').Trim()
+        if ($t.Length -gt 60) { $t = $t.Substring(0, 60) }
+        if ($t -match ':') {
+            $errs.Add(('{0}: 端点回的是 IPv6（{1}）' -f $u, $t))
+        } else {
+            $errs.Add(('{0}: 返回里没有 IPv4（{1}）' -f $u, $t))
         }
     }
+    # 每个端点的失败原因都留着：只报最后一个，会把「主端点早就挂了」这条关键信息吃掉
+    $errTxt = if ($errs.Count -gt 0) { $errs -join '；' } else { '没有可用的查询端点' }
     return [pscustomobject]@{
-        Kind = $Kind; Ok = $false; Ip = ''; Via = ($uris -join ', '); Ms = 0; Error = $lastErr
+        Kind = $Kind; Ok = $false; Ip = ''; Via = ($uris -join ', '); Ms = 0; Error = $errTxt
     }
 }
 
@@ -1530,6 +1637,9 @@ function Show-Status {
     $v6 = Get-Uplink IPv6
     $ks = Get-KillswitchProcess
     $bypass = Test-EgressBypass -Uplink $v4
+    # R3 暂停态在下面好几处都要用到（暂停原因、微信补充、上次写入），一次读完别重复读盘
+    $stAll = Get-SavedState
+    $r3Paused = [bool]($stAll -and $stAll.pausedByExitNode)
 
     Write-Host ''
     Write-Host '== 分流开关 ==' -ForegroundColor Cyan
@@ -1551,7 +1661,7 @@ function Show-Status {
     # R3：exit node 关闭导致的「自动摘除」是环境派生状态，不是用户意图（PAUSED 才是），
     # 所以只在没 PAUSED 时显示，并且写清楚恢复条件 —— 否则用户只会看到「国内路由 0/4310」以为工具坏了。
     if (-not (Test-Paused)) {
-        $stInfo = Get-SavedState
+        $stInfo = $stAll
         if ($stInfo -and $stInfo.forced) {
             Write-Host '  暂停原因       : exit node 未启用，但路由是 -Force 显式铺的（保持不动）' -ForegroundColor Yellow
         } elseif ($stInfo -and $stInfo.pausedByExitNode) {
@@ -1639,7 +1749,9 @@ function Show-Status {
         $table = Get-RouteTable IPv4
         $cn = @(Get-CnPrefixes IPv4)
         $ok = @($cn | Where-Object { $table[$_] -and [int]$table[$_].ifIndex -eq $v4.IfIndex -and (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
-        Write-Host ("  IPv4           : {0}/{1} 条已指向 {2}" -f $ok, $cn.Count, $v4.Alias)
+        # 暂停态下 0/4288 是设计结果，行尾点一下，免得跟「写失败」混为一谈
+        $pzTip = if ($r3Paused) { '（已按 exit node 关闭暂停摘除，属预期）' } else { '' }
+        Write-Host ("  IPv4           : {0}/{1} 条已指向 {2}{3}" -f $ok, $cn.Count, $v4.Alias, $pzTip)
         # 有这条但下一跳不是当前网关：多半换了网络（网关变了）。这种状态下 apply 若不先摘，
         # CreateIpForwardEntry2 会一直回「已存在」，看着是 0/4310 却怎么跑都补不上。
         $wrong4 = @($cn | Where-Object {
@@ -1656,7 +1768,8 @@ function Show-Status {
         $table6 = Get-RouteTable IPv6
         $cn6 = @(Get-CnPrefixes IPv6)
         $ok6 = @($cn6 | Where-Object { $table6[$_] -and [int]$table6[$_].ifIndex -eq $v6.IfIndex -and (Format-NextHop $table6[$_].NextHop) -eq (Format-NextHop $v6.NextHop) }).Count
-        Write-Host ("  IPv6           : {0}/{1} 条已指向 {2}" -f $ok6, $cn6.Count, $v6.Alias)
+        $pzTip6 = if ($r3Paused) { '（已按 exit node 关闭暂停摘除，属预期）' } else { '' }
+        Write-Host ("  IPv6           : {0}/{1} 条已指向 {2}{3}" -f $ok6, $cn6.Count, $v6.Alias, $pzTip6)
     }
     # 微信系补充网段单独一行：默认不启用。混进上面的 CN 数字里，用户就分不清
     # 「4288 条客观段」和「22 条某 App 的快照」各自占多少。
@@ -1678,15 +1791,27 @@ function Show-Status {
                 (Format-NextHop $tw6[$_].NextHop) -eq (Format-NextHop $v6.NextHop) }).Count
         }
         $wxAllOk = (($okWx4 + $okWx6) -eq ($wx4.Count + $wx6.Count))
-        Write-Host ("  微信补充网段   : 已启用（v4 {0}/{1}、v6 {2}/{3} 条已生效）" -f $okWx4, $wx4.Count, $okWx6, $wx6.Count) `
-            -ForegroundColor $(if ($wxAllOk) { 'Green' } else { 'Yellow' })
+        if ($r3Paused) {
+            # 暂停态下这里必然 0/N —— 原来的「已启用（0/22 已生效）」读起来像自相矛盾的坏消息
+            Write-Host ("  微信补充网段   : 已随暂停摘除（v4 0/{0}、v6 0/{1}），重开 exit node 后自动写回" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
+        } else {
+            Write-Host ("  微信补充网段   : 已启用（v4 {0}/{1}、v6 {2}/{3} 条已生效）" -f $okWx4, $wx4.Count, $okWx6, $wx6.Count) `
+                -ForegroundColor $(if ($wxAllOk) { 'Green' } else { 'Yellow' })
+        }
     } else {
         Write-Host ("  微信补充网段   : 未启用（清单就绪：v4 {0} / v6 {1} 条；setup -IncludeWechat 才并入）" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
     }
     if (Test-Path -LiteralPath $script:StateFile) {
         $s = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json
         # off/remove 之后 state 里只剩开关记录（没有 appliedAt），这时不该打一行空的「上次写入」
-        if ($s.appliedAt) { Write-Host ("  上次写入       : {0}" -f $s.appliedAt) }
+        if ($s.appliedAt) {
+            $atTxt = $s.appliedAt
+            if ($r3Paused -and $s.pausedAt) {
+                # 暂停后不会再写，appliedAt 是暂停前那次的 —— 不注一句就成了「刚写过却没生效」
+                $atTxt = '{0}（{1} exit node 关闭后已暂停，这是暂停前最后一次）' -f $s.appliedAt, ([datetime]$s.pausedAt).ToString('yyyy-MM-dd HH:mm:ss')
+            }
+            Write-Host ("  上次写入       : {0}" -f $atTxt)
+        }
     }
     $meta = Join-Path $DataDir 'meta.json'
     if (Test-Path -LiteralPath $meta) {
@@ -1763,6 +1888,11 @@ function Invoke-Verify {
     if (-not $v4) { throw '找不到上行网卡' }
 
     $tsNow = Get-TailscaleState
+    # R3 之后，verify 必须知道「现在是不是按 exit node 关闭自动暂停了」：
+    # 暂停态下国内路由本来就不该在表里，再用「条数够不够 / 内核选谁」去判，只会得出反向结论。
+    $stV = Get-SavedState
+    $r3Paused = [bool]($stV -and $stV.pausedByExitNode)
+    $exitOn = [bool]$tsNow.ExitNodeOn
     $names = @{}
     # Get-NetAdapter 本机实测 5.2 秒，直接查 CIM 类只要百来毫秒
     foreach ($a in (Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName MSFT_NetAdapter -ErrorAction SilentlyContinue)) {
@@ -1811,8 +1941,14 @@ function Invoke-Verify {
             $color = if ($isTs) { 'Red' } else { 'Green' }
             $tag = if ($isTs) { '   <-- 不对：国内应该走物理网卡' } else { '' }
         } elseif ($dir -eq '海外') {
-            $color = if ($isTs) { 'Green' } else { 'Yellow' }
-            $tag = if ($isTs) { '' } else { '   <-- 海外也走物理链路？' }
+            if ($isTs) {
+                $color = 'Green'; $tag = ''
+            } elseif (-not $exitOn) {
+                # exit node 关着，海外本来就该走物理链路 —— 这不是异常，别拿黄字吓人
+                $color = 'DarkGray'; $tag = '   （exit node 未启用，海外走物理属预期）'
+            } else {
+                $color = 'Yellow'; $tag = '   <-- 海外也走物理链路？'
+            }
         } else {
             $color = 'Yellow'; $tag = ''
         }
@@ -1822,7 +1958,7 @@ function Invoke-Verify {
 
     # ---- 2. 实测出口 ----
     Write-Host ''
-    Write-Host '== 2. 实测出口（真发 HTTP 请求，看公网看到的是谁）==' -ForegroundColor Cyan
+    Write-Host '== 2. 实测出口（真发 HTTP 请求，看公网看到的是谁；仅 IPv4）==' -ForegroundColor Cyan
     $dom = $null
     $overseas = $null
     if ($NoProbe) {
@@ -1951,6 +2087,9 @@ function Invoke-Verify {
             foreach ($x in ($dnsOff | Sort-Object)) { Write-Host ("    {0}" -f $x) -ForegroundColor DarkYellow }
         }
     }
+    if ($r3Paused) {
+        Write-Host '  ↳ 已按「exit node 关闭自动摘路由」暂停：上面「走物理」是预期状态，不是补充清单没生效。' -ForegroundColor DarkGray
+    }
 
     }
 
@@ -1964,7 +2103,14 @@ function Invoke-Verify {
     $covBad = 0
     $covRows = New-Object System.Collections.Generic.List[object]
     $v6 = Get-Uplink IPv6
-    if (-not $api) {
+    if ($r3Paused) {
+        Write-Host '  已跳过：exit node 未启用，国内路由已按 R3 自动摘除。这一节判的是「内核会不会选我们写的那条」，' -ForegroundColor DarkGray
+        Write-Host '  路由都不在表里，判据不成立 —— 此时内核必然走物理默认路由，硬跑出来的「全部命中」是假绿灯。' -ForegroundColor DarkGray
+    } elseif (-not $exitOn) {
+        # exit node 没接管、state 又没记暂停：要么是 -Force 硬铺的，要么 state 丢了
+        Write-Host '  已跳过：exit node 未接管默认路由 —— 内核本来就走物理网卡，这一节判据恒真，跑出来没有意义。' -ForegroundColor DarkGray
+        Write-Host '  条数看第 6 节；要恢复分流，重开 exit node 或跑一次 apply。' -ForegroundColor DarkGray
+    } elseif (-not $api) {
         Write-Host '  已跳过（IP Helper API 不可用，或用了 -LegacyNetsh）：这节要逐条问内核，netsh 慢到不可用' -ForegroundColor DarkGray
     } else {
         $targets2 = @(Select-CoverageTarget -N $SampleN -Full:$Full)
@@ -2032,6 +2178,7 @@ function Invoke-Verify {
                 $table[$_] -and [int]$table[$_].ifIndex -eq $v4.IfIndex -and
                 (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
             Write-Host ("  路由    微信补充 {0}/{1} 条指向 {2}（可选扩展，已启用）" -f $okWx, $wx4c.Count, $v4.Alias)
+            if ($r3Paused) { Write-Host '          （已随暂停摘除，属预期）' -ForegroundColor DarkGray }
         }
     }
 
@@ -2061,7 +2208,17 @@ function Invoke-Verify {
         }
     }
 
-    if ($dom -and $overseas -and $dom.Ok -and $overseas.Ok) {
+    if ($r3Paused -and -not $exitOn) {
+        # 这是「工具按设计把路由摘了」，不是「路由没写全」—— 别让人去跑 apply 白费一次
+        Write-Host ("  判定    ✅ 已按「exit node 关闭自动摘路由」暂停：国内 {0} 条不在表里是预期状态，重开 exit node 会自动写回" -f $cn.Count) -ForegroundColor Green
+    } elseif ($r3Paused) {
+        if ($cn.Count -gt 0 -and $okCnt -ge $cn.Count) {
+            # state 说暂停、实际路由都在：以实测为准，别把「已经好了」说成「还没写回」
+            Write-Host ("  判定    ✅ 分流已恢复（{0}/{0} 条在位）—— state 里还留着暂停标记，下一轮 apply 会清掉" -f $cn.Count) -ForegroundColor Green
+        } else {
+            Write-Host ("  判定    ⏳ exit node 已经回来了，但国内路由还没写回（{0}/{1}）—— watch 下一轮会自动写；急就跑一次 apply" -f $okCnt, $cn.Count) -ForegroundColor Yellow
+        }
+    } elseif ($dom -and $overseas -and $dom.Ok -and $overseas.Ok) {
         if ($okCnt -eq 0) {
             # 最常见也最容易被误读的情况：还没 apply，国内也一起绕到海外了
             Write-Host '  判定    ⚠ 国内路由一条都没写 —— 现在所有流量（含国内）都从 exit node 出去，所以两个方向 IP 相同' -ForegroundColor Yellow
@@ -2099,12 +2256,18 @@ function Invoke-Verify {
         }
     } elseif ($dom -and (-not $dom.Ok) -and $bypass.State -eq 'blocked') {
         Write-Host '  判定    ❌ 配置对但走不通：killswitch 仍在拦物理链路，国内流量实际出不去' -ForegroundColor Red
+    } elseif ($dom -and (-not $dom.Ok)) {
+        # 以前这里什么都不说，只留下「下一步 apply」—— 把「探针端点挂了」误导成「路由没写」
+        Write-Host ("  判定    ⚠ 国内出口一个端点都没测通：{0}" -f $dom.Error) -ForegroundColor Yellow
+        Write-Host '          第 3 节物理链路是通的（纯 IP 直连），所以这多半是回显端点自己不通，不是分流写错。' -ForegroundColor Yellow
     } elseif ($dom -and $dom.Ok -and $okCnt -lt $cn.Count) {
         Write-Host ("  判定    ⚠ 国内能出去，但路由没写全（{0}/{1}），跑一次 apply 补齐" -f $okCnt, $cn.Count) -ForegroundColor Yellow
     }
 
     # 下一步建议：只在确实还没配好、或用户主动跳过实测时给，避免每次唠叨
-    if ($okCnt -eq 0) {
+    if ($r3Paused -and -not $exitOn) {
+        Write-Host '  下一步  重开 exit node（Tailscale 里选回节点），watch 下一轮自动写回 —— 不需要 apply' -ForegroundColor DarkGray
+    } elseif ($okCnt -eq 0) {
         Write-Host '  下一步  tailnetsplit.ps1 apply（需管理员）写入国内路由' -ForegroundColor Yellow
     } elseif ($okCnt -lt $cn.Count) {
         Write-Host '  下一步  再跑一次 apply 补齐差量' -ForegroundColor Yellow

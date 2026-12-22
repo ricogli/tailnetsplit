@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## v1.2.1 — 2026-12-22
+
+**修 `verify` 的两处误导：出口探针在双栈机器上必然失败；暂停态下两个小节自相矛盾**
+
+- **出口探针改成强制 IPv4**：新增 `Get-UrlBodyV4`，直接开 IPv4 socket 发 HTTP 请求（自行拆头、解 chunked），TLS 仍按原域名做 SNI 与证书校验，并保住 10013 错误码供 killswitch 判定。起因：双栈机器上 `HttpClient` 优先 AAAA，而回显端点多为双栈，返回 IPv6 文本被旧正则判成「返回里没有 IPv4」，于是「海外出口」长期误报失败。备选方案的实际排除理由：`HttpClient` 没有地址族开关；`SocketsHttpHandler.ConnectCallback` 赋 PowerShell 脚本块会抛 `There is no Runspace available to run scripts in this thread`；`curl.exe -4` 会吃掉 WSAEACCES，破坏 `blocked` 判定。
+- **端点池按「先 A-only、双栈垫底」重排**：国内 `ip.3322.net` → `myip.ipip.net`；海外 `ipv4.icanhazip.com` → `api.ipify.org`（国内直连实测被重置，降为第二顺位）→ `ifconfig.me/ip`。
+- **错误逐端点聚合**：以前只保留最后一个端点的错误，会把「主端点早就挂了」这条关键信息吃掉。3xx 重定向（报出 `Location`）与压缩体改成明确报「端点不可用」，不再当正文解析（也不跟随跳转）。
+- **`verify` 认识 R3 暂停态**：暂停时第 5 段「覆盖对账」跳过并说明判据不成立（该节判的是「内核会不会选我们写的那条」，路由都不在表里时恒为真，是假绿灯）；第 6 段判定改为「已按 R3 暂停，0 条属预期」，并不再建议 `apply`；第 1 段海外行不再打「海外也走物理链路？」的黄字告警，改为说明「属预期」。
+- **第 6 段补判定空档**：国内出口一个端点都没测通、而物理链路自检 `ok` 时，明确判「端点问题，不是分流写错」—— 以前这种情形一条判定都没有，只留「下一步 apply」，把人往错误方向推。
+- **`state` 与实测冲突时以实测为准**：`pausedByExitNode` 仍为真但路由已全在位，报「分流已恢复」，不再报「还没写回」。
+- **`status` 暂停态措辞**：国内路由行标「已按 exit node 关闭暂停摘除，属预期」，微信补充行改「已随暂停摘除」，`上次写入` 注明「这是暂停前最后一次」。
+- **实测**（本机 Win11）：探针 国内 102～730 ms、海外（经 exit node）916～1331 ms，首次量到 exit node 出口 IP；`verify` 在暂停态与正常态、pwsh 7.6 与 Windows PowerShell 5.1 下输出一致；R3 摘除（3 s 内 4310/1830）与恢复（30 s 内自动写回）在真实 `watch` 上双向验证。
+
 ## v1.2.0 — 2026-12-22
 
 **行为变更：exit node 关掉时自动摘除本工具的国内路由；`state` 改为单写者 + 原子写**
