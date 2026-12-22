@@ -55,6 +55,17 @@ param(
     # verify 时跳过「真发请求看公网 IP」这一步（只想看路由命中、不想等网络时用）
     [switch]$NoProbe,
 
+    # verify「覆盖对账」抽样条数。族间按清单条数分配名额，族内按掩码长度排序后等距取，
+    # 免得 /32 与 /8 混排时只抽到某一段。
+    [int]$SampleN = 200,
+
+    # verify「覆盖对账」全量核对（当前 6115 条，实测仍在 1 秒内；排查路由冲突时用）
+    [switch]$Full,
+
+    # verify 发现覆盖冲突时返回非 0。默认只报告：verify 是日常肉眼体检，
+    # 一上来就非 0 会把既有脚本和习惯弄坏，要接 CI 的人自己带这个开关。
+    [switch]$Strict,
+
     # log 动作显示的行数
     [int]$Lines = 40,
 
@@ -105,6 +116,10 @@ $script:StateDir  = Join-Path $Root 'state'
 $script:StateFile = Join-Path $StateDir 'state.json'
 $script:PauseFile = Join-Path $StateDir 'PAUSED'
 $script:LogFile   = Join-Path $StateDir 'tailnetsplit.log'
+# watch 的存活凭证。故意独立于 state.json：那份是 apply 的账本，写者一多就得抢锁，
+# 而心跳只是「我还在转」的旁证，几十字节、每轮覆盖写一次。
+$script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
+$script:Version = '1.1.2'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -173,6 +188,35 @@ function Set-Pause {
             ConvertTo-Json | Set-Content -LiteralPath $script:PauseFile -Encoding utf8
     } else {
         Remove-Item -LiteralPath $script:PauseFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Set-Heartbeat {
+    <# watch 每轮覆盖写一次（默认 30 秒），status 据此回答「活着吗、多久没动过」。
+       写失败只记一行日志，绝不 throw —— 心跳是旁证，不能因为它停掉分流主循环。 #>
+    param(
+        [int]$Rounds = 0,
+        [string]$Sig = '',
+        [switch]$Stopped
+    )
+    try {
+        $o = [ordered]@{
+            at              = (Get-Date).ToString('o')
+            pid             = $PID
+            intervalSeconds = $IntervalSeconds
+            rounds          = $Rounds
+            # 只留指纹末段：够比对「有没有换拓扑」，又不把 state 指纹写得到处都是
+            lastSigShort    = if ($Sig) { $Sig.Substring([Math]::Max(0, $Sig.Length - 24)) } else { '' }
+            version         = $script:Version
+        }
+        if ($Stopped) { $o['stoppedAt'] = (Get-Date).ToString('o') }
+        $o | ConvertTo-Json | Set-Content -LiteralPath $script:HeartbeatFile -Encoding utf8 -ErrorAction Stop
+        $script:HeartbeatWarned = $false
+    } catch {
+        if (-not $script:HeartbeatWarned) {
+            $script:HeartbeatWarned = $true
+            Write-Log ("心跳写入失败（不影响分流，下一轮重试）：{0}" -f $_.Exception.Message) 'WARN'
+        }
     }
 }
 
@@ -1278,6 +1322,38 @@ function Show-Status {
                 elseif ($taskOnDisk) { '已注册（SYSTEM 任务，普通权限看不到详情）' }
                 else { '未注册' }
     Write-Host ("  开机守护任务   : {0}" -f $taskDesc)
+    # 「任务已注册」只说明有东西会被拉起，不说明它还在转：卡死、被结束、空转都看不出来。
+    # 心跳由 watch 自己每轮写，比查进程更准（进程可能在，但循环已经卡死在一次 apply 里）。
+    $hbTxt = ''; $hbColor = 'DarkGray'; $hbTip = ''
+    if (-not (Test-Path -LiteralPath $script:HeartbeatFile)) {
+        $hbTxt = '无心跳（旧版本，或还没跑过 watch；重跑 task-install 换成新版）'
+    } else {
+        try {
+            $hb = Get-Content -LiteralPath $script:HeartbeatFile -Raw -ErrorAction Stop | ConvertFrom-Json
+            $iv = if ($hb.intervalSeconds) { [int]$hb.intervalSeconds } else { 30 }
+            $ageSec = ((Get-Date) - [datetime]$hb.at).TotalSeconds
+            $ageTxt = if ($ageSec -lt 120) { '{0:N0}s 前' -f $ageSec } else { '{0:N1} 分钟前' -f ($ageSec / 60) }
+            $aliveProc = Get-Process -Id ([int]$hb.pid) -ErrorAction SilentlyContinue
+            $aliveTxt = if ($aliveProc) { '' } else { '，进程已不在' }
+            if ($ageSec -gt (10 * $iv)) {
+                $hbTxt = '⚠ 心跳停滞（最近一次 {0}{1}，间隔 {2}s）' -f $ageTxt, $aliveTxt, $iv
+                $hbColor = 'Red'
+                $hbTip = '结束该进程后 Start-ScheduledTask -TaskName TailnetSplit'
+            } elseif ($ageSec -gt (3 * $iv)) {
+                $hbTxt = '⚠ 心跳停滞（最近一次 {0}，间隔 {1}s）' -f $ageTxt, $iv
+                $hbColor = 'Yellow'
+                $hbTip = '先观察一轮；超过 {0}s 还没更新再重启任务' -f (10 * $iv)
+            } else {
+                $hbTxt = '{0}（PID {1}{2}，间隔 {3}s，第 {4} 轮）' -f $ageTxt, $hb.pid, $aliveTxt, $iv, $hb.rounds
+                $hbColor = if ($aliveProc) { 'Green' } else { 'Yellow' }
+            }
+        } catch {
+            $hbTxt = '心跳文件读不出来（可能正被重写），watch 下一轮会覆盖'
+            $hbColor = 'Yellow'
+        }
+    }
+    Write-Host ("  watch 心跳     : {0}" -f $hbTxt) -ForegroundColor $hbColor
+    if ($hbTip) { Write-Host ("                   建议：{0}" -f $hbTip) -ForegroundColor Yellow }
     Write-Host '  一键还原       : tailnetsplit.ps1 off（摘路由）| panic（停服务，瞬时）' -ForegroundColor DarkGray
 
     Write-Host '== Tailscale ==' -ForegroundColor Cyan
@@ -1394,6 +1470,51 @@ function Show-Status {
     Write-Host ("  日志文件       : {0}" -f $script:LogFile) -ForegroundColor DarkGray
     Write-Host ("  结构化状态     : {0}" -f $script:StateFile) -ForegroundColor DarkGray
     Write-Host ''
+}
+
+function Select-CoverageTarget {
+    <# 覆盖对账的抽样：族间按清单条数分配名额，族内按掩码长度排序后等距取。
+       排序后等距 = 每个掩码长度都按比例被摸到，且同一参数下每次抽样结果一致（复跑能对比同一批）。
+       微信补充段不参与抽样而是全量核对、单独计数：它只有二十几条，混进主比分母反而看不清主段覆盖率。 #>
+    param([int]$N = 200, [switch]$Full)
+
+    $main4 = @(Get-CnPrefixes IPv4)
+    $main6 = @(Get-CnPrefixes IPv6)
+
+    $pick = {
+        param([string[]]$List, [int]$Quota)
+        if ($List.Count -eq 0 -or $Quota -le 0) { return @() }
+        if ($Quota -ge $List.Count) { return @($List) }
+        $sorted = @($List | Sort-Object { [int](([string]$_).Split('/')[1]) })
+        $step = $sorted.Count / $Quota
+        @(for ($i = 0; $i -lt $Quota; $i++) { $sorted[[int][Math]::Floor($i * $step)] })
+    }
+
+    if ($Full) {
+        $q4 = $main4.Count; $q6 = $main6.Count
+    } else {
+        $tot = $main4.Count + $main6.Count
+        $q4 = if ($tot -gt 0) { [int][Math]::Round($N * $main4.Count / $tot) } else { 0 }
+        $q6 = [Math]::Max(0, $N - $q4)
+    }
+
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($p in (& $pick $main4 $q4)) {
+        $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false })
+    }
+    foreach ($p in (& $pick $main6 $q6)) {
+        $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false })
+    }
+    if (Test-IncludeWechat) {
+        foreach ($p in @(Get-WechatExtra IPv4)) {
+            $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true })
+        }
+        foreach ($p in @(Get-WechatExtra IPv6)) {
+            $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true })
+        }
+    }
+    # 直接输出数组（不要用 ,$arr 包成一层）：调用方一律 @(...) 接，包一层会让 Where-Object 过滤不到元素
+    $out.ToArray()
 }
 
 function Invoke-Verify {
@@ -1592,9 +1713,69 @@ function Invoke-Verify {
 
     }
 
-    # ---- 5. 结论 ----
+    # ---- 5. 覆盖对账（我们写的每一条，内核最终是否真的选它）----
+    # 前面几节看的是「表里有没有这条」，这一节问的是「内核给这个目的地选的是不是这条」。
+    # 两者会不一致：更具体的 TUN/VPN 规则、Hyper-V 默认交换机、用户自己加的 /32 都会把我们的条目盖掉，
+    # 而路由表里那条仍然在、计数仍然是满的 —— 这正是「数字全绿但流量没走对」的来源。
     Write-Host ''
-    Write-Host '== 5. 结论 ==' -ForegroundColor Cyan
+    Write-Host '== 5. 覆盖对账（内核最终会选哪条路由）==' -ForegroundColor Cyan
+    $covTotal = 0
+    $covBad = 0
+    $covRows = New-Object System.Collections.Generic.List[object]
+    $v6 = Get-Uplink IPv6
+    if (-not $api) {
+        Write-Host '  已跳过（IP Helper API 不可用，或用了 -LegacyNetsh）：这节要逐条问内核，netsh 慢到不可用' -ForegroundColor DarkGray
+    } else {
+        $targets2 = @(Select-CoverageTarget -N $SampleN -Full:$Full)
+        $n4 = @($targets2 | Where-Object { -not $_.Extra -and $_.Family -eq 'IPv4' }).Count
+        $n6 = @($targets2 | Where-Object { -not $_.Extra -and $_.Family -eq 'IPv6' }).Count
+        $nEx = @($targets2 | Where-Object { $_.Extra }).Count
+        $scopeTxt = if ($Full) { '全量' } else { '抽样 {0} 条' -f ($n4 + $n6) }
+        Write-Host ("  {0}（v4 {1} / v6 {2}{3}）" -f $scopeTxt, $n4, $n6,
+            $(if ($nEx -gt 0) { "；补充段 $nEx 条全量" } else { '' })) -ForegroundColor DarkGray
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        foreach ($t in $targets2) {
+            $up = if ($t.Family -eq 'IPv4') { $v4 } else { $v6 }
+            # 该族没有上行（例如没有 IPv6 网关）时不计入分母：没有可比对的参照
+            if (-not $up) { continue }
+            $covTotal++
+            $d = $api::BestRouteDetail($t.Dest)
+            # 内核给不出结果（黑洞/未分配地址）按「问不到」处理，不算冲突 —— 这类地址本来就没有真实流量
+            if (-not $d) { continue }
+            $f = $d.Split('|')
+            $hitIf = [int]$f[0]; $hitHop = $f[1]; $hitPfx = $f[2]
+            if ($hitIf -eq [int]$up.IfIndex -and (Format-NextHop $hitHop) -eq (Format-NextHop $up.NextHop)) { continue }
+            $covBad++
+            if ($covRows.Count -lt 20) {
+                $covRows.Add([pscustomobject]@{
+                    Prefix = $t.Prefix; Dest = $t.Dest; Extra = $t.Extra
+                    HitPfx = $hitPfx; HitIf = $hitIf; HitHop = $hitHop
+                })
+            }
+        }
+        $sw.Stop()
+        Write-Host ("  结果：核对 {0} 条，命中物理网卡 {1}，被别的规则抢走 {2}（{3:N0} ms）" -f `
+            $covTotal, ($covTotal - $covBad), $covBad, $sw.Elapsed.TotalMilliseconds) `
+            -ForegroundColor $(if ($covBad -eq 0) { 'Green' } else { 'Yellow' })
+        foreach ($r in $covRows) {
+            $alias = if ($names[$r.HitIf]) { $names[$r.HitIf] } else { 'if {0}' -f $r.HitIf }
+            $hopTxt = if ($r.HitHop -eq '0.0.0.0' -or $r.HitHop -eq '::') { '直连' } else { $r.HitHop }
+            $tag = if ($r.Extra) { '  （补充段）' } else { '' }
+            Write-Host ('  ✗ ' + (Format-Cell $r.Prefix 26) + ' 实际命中 ' + $r.HitPfx +
+                ' → ' + $alias + ' (if ' + $r.HitIf + ') gw ' + $hopTxt + $tag) -ForegroundColor Yellow
+        }
+        if ($covBad -gt $covRows.Count) {
+            Write-Host ("  … 另有 {0} 条同类情况未逐条列出（-Full 也不逐条，只计数）" -f ($covBad - $covRows.Count)) -ForegroundColor DarkGray
+        }
+        if ($covBad -gt 0) {
+            Write-Host '  ↳ 这些段实际走别的接口。TUN/VPN（Clash、WireGuard、Hyper-V 默认交换机）抢同前缀属正常；' -ForegroundColor DarkYellow
+            Write-Host '    若不该被抢，查那条更具体前缀的接口与网关，它比我们的条目更长所以优先。' -ForegroundColor DarkYellow
+        }
+    }
+
+    # ---- 6. 结论 ----
+    Write-Host ''
+    Write-Host '== 6. 结论 ==' -ForegroundColor Cyan
     $table = Get-RouteTable IPv4
     $cn = @(Get-CnPrefixes IPv4)
     $okCnt = @($cn | Where-Object {
@@ -1611,6 +1792,15 @@ function Invoke-Verify {
                 (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
             Write-Host ("  路由    微信补充 {0}/{1} 条指向 {2}（可选扩展，已启用）" -f $okWx, $wx4c.Count, $v4.Alias)
         }
+    }
+
+    # 覆盖对账单独一行：条目数字绿了、流量却没走对，最常见的原因就在这一行里
+    if ($covTotal -gt 0) {
+        $covTxt = if ($covBad -eq 0) { "核对 {0} 条，全部命中物理网卡" -f $covTotal }
+                  else { "核对 {0} 条，{1} 条被别的规则抢走" -f $covTotal, $covBad }
+        $covTip = if ($covBad -gt 0 -and -not $Strict) { '（要让它非 0 退出用 -Strict）' } else { '' }
+        Write-Host ("  覆盖    {0}{1}" -f $covTxt, $covTip) `
+            -ForegroundColor $(if ($covBad -eq 0) { 'Green' } else { 'Yellow' })
     }
 
     if ($dom) {
@@ -1679,6 +1869,11 @@ function Invoke-Verify {
         Write-Host '  下一步  再跑一次 apply 补齐差量' -ForegroundColor Yellow
     } elseif ($NoProbe) {
         Write-Host '  下一步  verify（去掉 -NoProbe）看两个方向的真实公网 IP' -ForegroundColor DarkGray
+    }
+    # -Strict 只在明确要求时改变退出码：默认让 verify 保持「看一眼」的定位
+    if ($Strict -and $covBad -gt 0) {
+        $script:ExitCode = 1
+        Write-Host ("  -Strict：覆盖异常 {0} 条，退出码 1" -f $covBad) -ForegroundColor Yellow
     }
     Write-Host ''
 }
@@ -1868,70 +2063,80 @@ function Invoke-Watch {
     $lastKillAttempt = [datetime]::MinValue
     $fails = 0
     $sleep = $IntervalSeconds
-    while ($true) {
-        try {
-            if (Test-Paused) {
-                if (-not $pausedLogged) { Write-Log '总开关 off：watch 空转，不写任何路由' 'WARN'; $pausedLogged = $true }
-                Start-Sleep -Seconds $IntervalSeconds
-                continue
-            }
-            if ($pausedLogged) { Write-Log '总开关恢复 on：watch 继续工作'; $pausedLogged = $false; $last = '' }
-
-            $ts = Get-TailscaleState
-            $v4 = Get-Uplink IPv4
-            $v6 = Get-Uplink IPv6
-            if (-not $v4) {
-                # 开机早期 / 断网 / 只有 IPv6 的机器：还没有 IPv4 上行，别把它当异常刷日志
-                if (-not $noUplinkLogged) { Write-Log '当前没有可用的物理上行（开机或断网中），等待…' 'WARN'; $noUplinkLogged = $true; $last = '' }
-                Start-Sleep -Seconds $IntervalSeconds
-                continue
-            }
-            if ($noUplinkLogged) { Write-Log '物理上行恢复，继续守护'; $noUplinkLogged = $false; $last = '' }
-            # 锁定的上行（-UplinkAlias）失效、已回退自动探测：只在状态变化时提示一次，
-            # 否则换了网卡的这台机器会每个巡检周期刷一行。
-            $fbNote = Get-UplinkNote $v4
-            if ($fbNote) {
-                if (-not $noFbLogged) { Write-Log ("上行回退：{0}；换回原网卡会自动恢复。" -f $fbNote) 'WARN'; $noFbLogged = $true; $last = '' }
-            } elseif ($noFbLogged) {
-                Write-Log '锁定的上行已恢复，切回锁定网卡'; $noFbLogged = $false; $last = ''
-            }
-            # IPv6 是可选能力：无 IPv6 网关时只降级处理 IPv4，并且只在状态变化时提示一次。
-            # Get-Uplink 本身不再写日志（它每分钟会被调用多次），避免日志被重复 INFO 刷屏。
-            if ($v6) {
-                if ($noV6Logged) { Write-Log 'IPv6 上行恢复（有 IPv6 网关），恢复写入 IPv6 国内路由'; $noV6Logged = $false; $last = '' }
-            } elseif (-not $noV6Logged) {
-                Write-Log '当前没有 IPv6 网关：本轮只处理 IPv4，IPv6 目的地走 exit node' 'INFO'
-                $noV6Logged = $true
-            }
-            $sig = New-StateSignature -V4 $v4 -V6 $v6 -Ts $ts
-            # 必须先解锁再写路由。没打补丁的机器上，Invoke-Apply 一旦测到 killswitch 就 throw，
-            # 这段原先排在 apply 之后，throw 直接跳进 catch，AutoUnlock 永远轮不到执行 ——
-            # 表现就是「装了开机任务、日志一直刷 ERROR、分流永远不生效」。
-            if ($AutoUnlock) {
-                $bypass = Test-EgressBypass -Uplink $v4 -TimeoutMs 2000
-                if ($bypass.State -eq 'blocked' -and ((Get-Date) - $lastKillAttempt).TotalMinutes -ge 1) {
-                    $lastKillAttempt = Get-Date
-                    Write-Log '物理链路被 killswitch 拦截，先解锁再写路由…' 'WARN'
-                    Invoke-Unlock
-                    $sig = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
+    $rounds = 0
+    try {
+        while ($true) {
+            $rounds++
+            # 每轮都写一次心跳，位置在所有提前 continue（暂停中、没有上行）之前：
+            # status 问的是「还在转吗」，不是「这轮干了活吗」，写在判断之后会让空转的 watch 误报停滞。
+            Set-Heartbeat -Rounds $rounds -Sig $last
+            try {
+                if (Test-Paused) {
+                    if (-not $pausedLogged) { Write-Log '总开关 off：watch 空转，不写任何路由' 'WARN'; $pausedLogged = $true }
+                    Start-Sleep -Seconds $IntervalSeconds
+                    continue
                 }
+                if ($pausedLogged) { Write-Log '总开关恢复 on：watch 继续工作'; $pausedLogged = $false; $last = '' }
+
+                $ts = Get-TailscaleState
+                $v4 = Get-Uplink IPv4
+                $v6 = Get-Uplink IPv6
+                if (-not $v4) {
+                    # 开机早期 / 断网 / 只有 IPv6 的机器：还没有 IPv4 上行，别把它当异常刷日志
+                    if (-not $noUplinkLogged) { Write-Log '当前没有可用的物理上行（开机或断网中），等待…' 'WARN'; $noUplinkLogged = $true; $last = '' }
+                    Start-Sleep -Seconds $IntervalSeconds
+                    continue
+                }
+                if ($noUplinkLogged) { Write-Log '物理上行恢复，继续守护'; $noUplinkLogged = $false; $last = '' }
+                # 锁定的上行（-UplinkAlias）失效、已回退自动探测：只在状态变化时提示一次，
+                # 否则换了网卡的这台机器会每个巡检周期刷一行。
+                $fbNote = Get-UplinkNote $v4
+                if ($fbNote) {
+                    if (-not $noFbLogged) { Write-Log ("上行回退：{0}；换回原网卡会自动恢复。" -f $fbNote) 'WARN'; $noFbLogged = $true; $last = '' }
+                } elseif ($noFbLogged) {
+                    Write-Log '锁定的上行已恢复，切回锁定网卡'; $noFbLogged = $false; $last = ''
+                }
+                # IPv6 是可选能力：无 IPv6 网关时只降级处理 IPv4，并且只在状态变化时提示一次。
+                # Get-Uplink 本身不再写日志（它每分钟会被调用多次），避免日志被重复 INFO 刷屏。
+                if ($v6) {
+                    if ($noV6Logged) { Write-Log 'IPv6 上行恢复（有 IPv6 网关），恢复写入 IPv6 国内路由'; $noV6Logged = $false; $last = '' }
+                } elseif (-not $noV6Logged) {
+                    Write-Log '当前没有 IPv6 网关：本轮只处理 IPv4，IPv6 目的地走 exit node' 'INFO'
+                    $noV6Logged = $true
+                }
+                $sig = New-StateSignature -V4 $v4 -V6 $v6 -Ts $ts
+                # 必须先解锁再写路由。没打补丁的机器上，Invoke-Apply 一旦测到 killswitch 就 throw，
+                # 这段原先排在 apply 之后，throw 直接跳进 catch，AutoUnlock 永远轮不到执行 ——
+                # 表现就是「装了开机任务、日志一直刷 ERROR、分流永远不生效」。
+                if ($AutoUnlock) {
+                    $bypass = Test-EgressBypass -Uplink $v4 -TimeoutMs 2000
+                    if ($bypass.State -eq 'blocked' -and ((Get-Date) - $lastKillAttempt).TotalMinutes -ge 1) {
+                        $lastKillAttempt = Get-Date
+                        Write-Log '物理链路被 killswitch 拦截，先解锁再写路由…' 'WARN'
+                        Invoke-Unlock
+                        $sig = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
+                    }
+                }
+                if ($sig -ne $last) {
+                    Write-Log ("拓扑变化，重算（exit node={0}, 上行={1}/{2}）" -f $ts.ExitNodeName, $v4.Alias, $v4.NextHop)
+                    Invoke-Apply -Quiet
+                    $last = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
+                }
+                # 成功一轮：清退避
+                if ($fails -gt 0) { Write-Log ("watch 恢复正常（此前连续失败 {0} 次）" -f $fails); $fails = 0 }
+                $sleep = $IntervalSeconds
+            } catch {
+                $fails++
+                # 指数退避：失败一次 2 倍，最多 5 分钟。实测每次重算要读整表（6k 条时约 9s），
+                # 不设上限就会每 10 秒烧掉 1s CPU 并把日志刷爆。
+                $sleep = [int][Math]::Min($IntervalSeconds * [Math]::Pow(2, [Math]::Min($fails, 5)), 300)
+                Write-Log ("watch 循环异常（连续第 {0} 次，{1}s 后重试）：{2}" -f $fails, $sleep, $_.Exception.Message) 'ERROR'
             }
-            if ($sig -ne $last) {
-                Write-Log ("拓扑变化，重算（exit node={0}, 上行={1}/{2}）" -f $ts.ExitNodeName, $v4.Alias, $v4.NextHop)
-                Invoke-Apply -Quiet
-                $last = New-StateSignature -V4 (Get-Uplink IPv4) -V6 (Get-Uplink IPv6) -Ts (Get-TailscaleState)
-            }
-            # 成功一轮：清退避
-            if ($fails -gt 0) { Write-Log ("watch 恢复正常（此前连续失败 {0} 次）" -f $fails); $fails = 0 }
-            $sleep = $IntervalSeconds
-        } catch {
-            $fails++
-            # 指数退避：失败一次 2 倍，最多 5 分钟。实测每次重算要读整表（6k 条时约 9s），
-            # 不设上限就会每 10 秒烧掉 1s CPU 并把日志刷爆。
-            $sleep = [int][Math]::Min($IntervalSeconds * [Math]::Pow(2, [Math]::Min($fails, 5)), 300)
-            Write-Log ("watch 循环异常（连续第 {0} 次，{1}s 后重试）：{2}" -f $fails, $sleep, $_.Exception.Message) 'ERROR'
+            Start-Sleep -Seconds $sleep
         }
-        Start-Sleep -Seconds $sleep
+    } finally {
+        # 退出路径（异常跳出循环、被任务计划程序结束前的正常返回）也留一次，免得 status 永远停在旧时间
+        Set-Heartbeat -Rounds $rounds -Sig $last -Stopped
     }
 }
 
@@ -2240,7 +2445,7 @@ function Show-Help {
 
     Write-Host '  【最常用】' -ForegroundColor $c
     Write-Host '    setup            一条走完：前提检查 → 自动解锁 killswitch → 写国内路由（约 3 秒）' -ForegroundColor $w
-    Write-Host '    verify           体检：国内/海外两个方向的实际出口 IP 是否真的分开' -ForegroundColor $w
+    Write-Host '    verify           体检：两个方向的实际出口 IP，以及覆盖对账（我们写的路由内核是否真的在用）' -ForegroundColor $w
     Write-Host '    task-install     注册开机自启（SYSTEM 常驻 watch），之后不用手动跑任何命令' -ForegroundColor $w
     Write-Host ''
 
@@ -2272,6 +2477,9 @@ function Show-Help {
     Write-Host '    -DryRun                 只打印计划，不改系统' -ForegroundColor $w
     Write-Host '    -Force                  明知 killswitch 在拦也硬写路由' -ForegroundColor $w
     Write-Host '    -NoProbe                verify 时跳过发 HTTP 请求那一步' -ForegroundColor $w
+    Write-Host '    -SampleN 200            verify 覆盖对账抽样条数（族间按清单比例分配，族内按掩码分层等距取）' -ForegroundColor $w
+    Write-Host '    -Full                   verify 覆盖对账改全量核对（实测 6140 条约 1.7 秒）' -ForegroundColor $w
+    Write-Host '    -Strict                 verify 发现覆盖冲突就返回非 0（默认只报告，不动既有脚本习惯）' -ForegroundColor $w
     Write-Host '    -IntervalSeconds 30     watch 轮询间隔（秒）' -ForegroundColor $w
     Write-Host '    -AutoUnlock             watch 发现被拦就自动解锁（task-install 自动带上）' -ForegroundColor $w
     Write-Host '    -UplinkAlias "Wi-Fi 2"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定；' -ForegroundColor $w
@@ -2314,3 +2522,7 @@ switch ($Action) {
     'task-install' { Assert-Admin '注册计划任务'; Invoke-TaskInstall }
     'task-remove'  { Assert-Admin '删除计划任务'; Invoke-TaskRemove }
 }
+
+# -Strict 只对 verify 有意义：默认不改退出码，这是「日常肉眼体检」这个定位的一部分。
+# 放在 switch 之后统一退出，避免在函数里 exit（那样会跳过管道收尾）。
+if ($script:ExitCode) { exit $script:ExitCode }

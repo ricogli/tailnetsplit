@@ -300,6 +300,37 @@ public static class TsRoute
         return string.Format("{0}|{1}", best.InterfaceIndex, HopText(best));
     }
 
+    /// <summary>
+    /// 同 BestRouteFor，但把「命中的那条路由」的目的前缀也带出来，返回 "接口索引|下一跳|前缀|度量"。
+    /// 覆盖对账要用它点名反例：只说「走了 if 41」没用，得说清是被哪条更具体的路由抢走的。
+    /// </summary>
+    public static string BestRouteDetail(string destIp)
+    {
+        IPAddress ip;
+        if (!IPAddress.TryParse(destIp, out ip)) return string.Empty;
+        byte[] b = ip.GetAddressBytes();
+
+        SockaddrInet dst = new SockaddrInet();
+        dst.Family = (ushort)(b.Length == 4 ? AF_INET : AF_INET6);
+        if (b.Length == 4)
+        {
+            dst.F4 = BitConverter.ToUInt32(b, 0);
+        }
+        else
+        {
+            dst.A1 = BitConverter.ToUInt32(b, 0);
+            dst.A2 = BitConverter.ToUInt32(b, 4);
+            dst.A3 = BitConverter.ToUInt32(b, 8);
+            dst.A4 = BitConverter.ToUInt32(b, 12);
+        }
+
+        MibIpForwardRow2 best = new MibIpForwardRow2();
+        SockaddrInet bestSrc = new SockaddrInet();
+        uint rc = GetBestRoute2(IntPtr.Zero, 0, IntPtr.Zero, ref dst, 0, ref best, ref bestSrc);
+        if (rc != 0) return string.Empty;
+        return string.Format("{0}|{1}|{2}|{3}", best.InterfaceIndex, HopText(best), DstText(best), best.Metric);
+    }
+
     /// <summary>诊断用：把 GetBestRoute2 的返回码也带出来。</summary>
     public static string BestRouteDiag(string destIp)
     {
