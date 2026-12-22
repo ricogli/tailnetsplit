@@ -1,5 +1,37 @@
 # CHANGELOG
 
+## v1.1.0 — 2026-12-22
+
+**微信系补充网段改为显式开关（默认关闭）**
+
+行为变更：本工具的主体是「国家级 CN 段」分流，微信/公众号补充清单是针对某个 App 的域名解析快照，会过期、也带个人取舍，不该在用户不知情时默认塞进主清单。因此：
+
+- **新增 `-IncludeWechat`（默认关闭）**：`Get-CnPrefixes` 回归纯 `cn-v4.txt` / `cn-v6.txt`，只有显式启用才叠加 `wechat-extra-v4.txt` / `-v6.txt`。
+- **开关持久化**：取舍记进 `state.json` 的 `includeWechat`，之后 `setup` / `apply` / `watch` 不带开关都沿用上次的选择（`off` / `remove` 也保留这一项）。`task-install` **刻意不把开关写进任务参数** —— 参数与 `state.json` 会变成两个真相源：任务里写着 `-IncludeWechat` 的话，用户之后 `apply -IncludeWechat:$false` 也压不住（`watch` 每轮按参数走，重启后又被拉回开启）。统一读 `state.json` 后，切换开关下一个巡检周期即生效，不必重装任务。
+- **提权不丢开关**：`Assert-Admin` 拉起提权进程时透传显式开关（`-IncludeWechat` / `-IncludeWechat:$false`）。旧实现漏传，非管理员终端敲的开关在 UAC 之后静默失效，退回 `state.json` 里的旧值。
+- **关掉就必须摘干净**：`apply` 新增「补充网段收窄」清理 —— 按 `state.json` 上一轮记录的 `extra4`/`extra6`，摘掉已经不在当前清单里的路由（开关关掉、或清单刷新变小都属这一类）。不清理的话会静默留在表里，`off` 也只能靠旧记录兜底。
+- **`off` / `remove` 保留开关偏好**：清空 `uplink4/uplink6/appliedAt/extra*`，但写回 `includeWechat` 一项 —— 它是配置不是运行时状态，删了就得每次重新敲。
+- **`status` 单独一行**：`微信补充网段 : 未启用（清单就绪：v4 22 / v6 3 条）` 或 `已启用（v4 22/22、v6 3/3 条已生效）`，不再混进 CN 路由数。
+- **`verify` 第 4 节按开关执行**：未启用只打一行提示（不再用红字冒充故障），启用才跑「微信进程真实连接」断言；第 5 节判定里也单独列一行 `路由 微信补充 N/M`。
+- **指纹带上开关**：`New-StateSignature` 末位加入开关状态，切换开关本身也会让 `watch` 重算；未启用时不再把补充清单的 mtime 算进指纹（换了个用不到的文件不该触发重算）。
+
+实测（同一台机器，同一上行）：
+
+| 场景 | 结果 |
+|---|---|
+| 默认模式 `apply`（此前开着，表里留着 22 条） | `补充网段收窄（IPv4）：摘掉 22 条`、`（IPv6）：摘掉 3 条` → IPv4 4288/4288、IPv6 1827/1827 |
+| `apply -IncludeWechat` | 待写 22/3 条 → IPv4 4310/4310、IPv6 1830/1830，日志尾注「微信补充：已启用」 |
+| 紧接着不带开关 `apply` | `路由已是最新，无需变更`（沿用上次选择，未回落成关闭） |
+| `status -IncludeWechat`（state 里是关） | 显示「已启用（v4 0/22…）」，且 state 未被改动 —— 显式开关优先、`status` 只读 |
+| `apply -IncludeWechat:$false` | 摘掉 22+3 条 → 4288/1827，尾注「微信补充：未启用」 |
+| `off` | 删除 4288/1827 条；`state.json` 只剩 `{ includeWechat: false, clearedAt: … }`；`status` 显示 `0/4288` 与「微信补充网段：未启用」 |
+| `on` | 4288/1827 全量恢复，仍是未启用口径 |
+| 未启用时 `verify -NoProbe` | 第 4 节只打「未启用（默认）…不报结论」，无红字 |
+| 启用时 `verify -NoProbe` | 4 条微信连接 / 4 个对端全走物理，113 个解析地址全走物理 |
+| 非管理员 `apply -IncludeWechat`（走 UAC 提权） | 提权子进程写进 22+3 条 → 4310/1830，`state.includeWechat=true`（修复前会静默退回关闭） |
+| 非管理员 `apply -IncludeWechat:$false` | 摘掉 22+3 条 → 4288/1827，`state.includeWechat=false`；`43.130.30.1`、`203.205.232.1` 回到 Tailscale 网卡 |
+| 重跑 `task-install` 后回读任务 XML | 参数无 `-IncludeWechat`，`-UplinkAlias` / `-AutoUnlock` 照旧 |
+
 ## v1.0.2 — 2026-12-21
 
 **换网络后路由改不动 / 没有 IPv6 的网络打死 watch**

@@ -56,7 +56,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 - **DNS 默认不分域**：国内域名会解析到海外边缘（例如 baidu → `103.235.46.96`），站点仍经 exit node 访问，慢但能开。可选 `dns-domestic`，代价是 `223.5.5.5` 不可达时单次查询卡 16.6 秒且不回退。
 - **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
-- **微信系清单也是快照**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成。微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见 5.8 节）。
+- **微信系补充网段默认不启用**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成，属于可选扩展，`apply -IncludeWechat` 才并入。它同样是快照，微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见 5.8 节）。
 - **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
 - **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾，但它**必须真的重启过**才能加载新脚本；`status` 出现「N 条存在但下一跳过期」就是这个信号。
 
@@ -241,7 +241,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 > **`Get-ScheduledTask` 查不到 `TailnetSplit` ≠ 没装上。** 该任务以 SYSTEM 身份运行，任务计划程序给它的安全描述符只包含 SYSTEM 与 Administrators；普通权限下 `Get-ScheduledTask` 返回空、`schtasks /query` 直接 `Access is denied`。用 `schtasks /create /ru SYSTEM` 建的对照任务表现完全一样，属系统既有行为。确认装没装看 `status`（判据是 `C:\Windows\System32\Tasks\TailnetSplit` 是否落盘），或在管理员终端打开 `taskschd.msc`。
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在也硬写路由）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-IncludeWechat`（**可选**：把 `data/wechat-extra-*.txt` 的微信/公众号补充网段并入清单，默认不启用，见 5.8 节）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 
@@ -365,7 +365,17 @@ www.bilibili.com  -> 183.232.239.21, 120.240.224.12      ← 国内
 
 （`ip.3322.net` 和 `myip.ipip.net` 本身也在清单里 —— 否则 verify 的国内端点会解析到海外，把结论带偏。）
 
-### 5.8 微信系直连：那是路由问题，不是 DNS 问题（2026-12-20 补）
+### 5.8 微信系直连：那是路由问题，不是 DNS 问题（2026-12-20 补，2026-12-22 改为可选开关）
+
+> **默认关闭。** 这一节描述的补充网段（`data/wechat-extra-v4.txt` / `-v6.txt`）属于**可选扩展**：
+> 本工具的主体是「国家级 CN 段」分流，微信清单是针对某个 App 的解析快照，会过期、也带个人取舍，
+> 所以不再无条件塞进主清单。要启用：`apply -IncludeWechat`；关闭：`apply -IncludeWechat:$false`
+> （关闭时会把已写入的补充路由一并摘掉）。开关记在 `state.json` 的 `includeWechat` 里，
+> 之后 `setup` / `apply` / `watch` 不带开关就沿用上次的选择；`task-install` 刻意**不**把这个开关写进
+> 任务参数（两处都记就成了两个真相源，任务里写着 `-IncludeWechat` 的话，之后 `apply -IncludeWechat:$false`
+> 也压不住 —— watch 每轮按参数走，重启后又拉回开启）。所以切完开关下一个巡检周期就生效，不必重装任务。
+> 未启用时 `verify` 的第 4 节只提示「未启用」，不报红字；`status` 里补充网段也是独立一行。
+> 数据文件、生成器 `tools/update-wechat-extra.ps1` 都保留，随时可重跑刷新。
 
 抓公众号、收发消息时微信认出「你在境外」，`dns-domestic` 救不了 —— 它只决定**解析去问谁**，不决定**流量从哪走**。实测：
 
@@ -466,7 +476,7 @@ state\                      运行状态、日志、编译产物（已在 .gitig
 
 1. **Tailscale 升级会覆盖补丁**：升级后 `verify` 会重新变红，重打补丁即可。
 
-2. **物理链路没有 IPv6 时**，国内 IPv6 目的地仍会走 exit node（此时建议直接关掉网卡 IPv6，或忽略）。
+2. **物理链路没有 IPv6 时**，国内 IPv6 目的地仍会走 exit node（此时建议直接关掉网卡 IPv6，或忽略）。开了 `-IncludeWechat` 也一样：`status` 会显示 `v6 0/3`，那是没有 IPv6 上行可写，不是开关没生效 —— 微信的 IPv6 长连接会继续经 exit node，IPv4 那部分照样直连。
 
 3. **killswitch 关闭后不再防泄漏**：出口节点断线时，海外流量会… 仍走隧道（路由还在），但若隧道整体掉了，部分应用可能直连本地网络。这是分流的必然代价。
 
