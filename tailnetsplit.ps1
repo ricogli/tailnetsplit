@@ -2280,6 +2280,7 @@ function Show-Help {
     Write-Host '    -LegacyNetsh            路由读写退回 netsh（慢 10~30 倍，仅排查用）' -ForegroundColor $w
     Write-Host '    -IncludeWechat          并入微信/公众号补充网段（默认关闭；取舍记进 state.json）' -ForegroundColor $w
     Write-Host '                            -IncludeWechat:$false 显式关闭，并把已写入的补充路由摘掉' -ForegroundColor DarkGray
+    Write-Host '                            清单是快照（微信会换 IP）：tools\update-wechat-extra.ps1 重新采样后再 apply' -ForegroundColor DarkGray
     Write-Host '    -RestoreTailscale       off / panic 时顺带重启 Tailscale' -ForegroundColor $w
     Write-Host ''
 

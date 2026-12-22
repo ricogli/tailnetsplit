@@ -373,7 +373,7 @@ www.bilibili.com  -> 183.232.239.21, 120.240.224.12      ← 国内
 > **默认关闭。** 这一节描述的补充网段（`data/wechat-extra-v4.txt` / `-v6.txt`）属于**可选扩展**：
 > 本工具的主体是「国家级 CN 段」分流，微信清单是针对某个 App 的解析快照，会过期、也带个人取舍，
 > 所以不再无条件塞进主清单。要启用：`setup -IncludeWechat`（`apply -IncludeWechat` 同样有效，
-> 区别只是前者还会顺带做前提检查）；关闭：`apply -IncludeWechat:$false`
+> 区别只是前者还会顺带做前提检查）；关闭：`setup -IncludeWechat:$false`（`apply -IncludeWechat:$false` 等效）
 > （关闭时会把已写入的补充路由一并摘掉）。开关记在 `state.json` 的 `includeWechat` 里，
 > 之后 `setup` / `apply` / `watch` 不带开关就沿用上次的选择；`task-install` 刻意**不**把这个开关写进
 > 任务参数（两处都记就成了两个真相源，任务里写着 `-IncludeWechat` 的话，之后 `apply -IncludeWechat:$false`
