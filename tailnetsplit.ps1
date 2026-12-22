@@ -342,18 +342,32 @@ function Get-Uplink {
 
     if ($ForceAlias) {
         $hit = $nics | Where-Object { $_.Name -eq $ForceAlias } | Select-Object -First 1
-        if (-not $hit) { throw "找不到名为 '$ForceAlias' 的活动网卡（可用 Get-NetAdapter 查看）" }
-        $c = New-UplinkCandidate $hit $Family
-        if (-not $c) {
-            # IPv6 是可选能力：酒店 / 公共 Wi-Fi / 部分家用路由器根本没有 IPv6 网关。
-            # 这时绝不能抛错 —— 一抛错，watch 每轮都在这里炸，连 IPv4 分流也一起停摆。
-            # 也刻意不在这里写日志：Get-Uplink 每轮被多处调用（watch / apply / 状态签名），
-            # 在这里打日志就是一分钟刷好几行。提示交给调用方按「状态变化」打一次（见 Invoke-Watch 的 $noV6Logged）。
-            if ($Family -eq 'IPv6') { return $null }
-            throw "网卡 '$ForceAlias' 上没有 $Family 网关，无法作为上行"
+        $c = if ($hit) { New-UplinkCandidate $hit $Family } else { $null }
+        if ($c) { return $c }
+        # 锁定的网卡不在了（笔记本从酒店 Wi-Fi 换到公司有线、或手动关了 Wi-Fi），
+        # 或者它这一族没有网关 —— 都回退自动探测。锁定只是防「SYSTEM 环境把没插线的那块
+        # 当成上行」，不是硬约束：旧实现在这里直接 throw，watch 每轮都炸、退避到 300 秒，
+        # 连 IPv4 分流一起停摆，路由还指着已失效的网关。
+        # 回退原因挂在 FallbackFrom 上（不在这里写日志，原因见文件其它 Get-Uplink 注释），
+        # 由调用方按「状态变化」提示一次。
+        $auto = Get-UplinkAuto $Family
+        if ($auto) {
+            $auto | Add-Member -NotePropertyName FallbackFrom -NotePropertyValue $ForceAlias -Force
+            return $auto
         }
-        return $c
+        if ($Family -eq 'IPv6') { return $null }
+        throw "锁定的上行 '$ForceAlias' 不可用，自动探测也没找到其他 $Family 上行（Get-NetAdapter 看网卡名与状态）"
     }
+
+    return Get-UplinkAuto $Family
+}
+
+function Get-UplinkAuto {
+    <# 纯自动探测（不含 -UplinkAlias）。单独成函数，是为了让 Get-Uplink 在锁定网卡失效时
+       能复用完全相同的挑选逻辑，避免两套判据漂移。 #>
+    param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.OperationalStatus -eq [System.Net.NetworkInformation.OperationalStatus]::Up }
 
     $phys = Get-PhysicalIfIndexSet
     $cands = @(foreach ($ni in $nics) {
@@ -396,6 +410,16 @@ function Get-Uplink {
         $c.Total = $m
     }
     $cands | Sort-Object Total | Select-Object -First 1
+}
+
+function Get-UplinkNote {
+    <# 锁定网卡失效回退时的一句话说明；正常情况返回 $null。调用方自己决定 Info 还是 Warn、
+       以及要不要按状态变化只打一次。 #>
+    param($Uplink)
+    if ($Uplink -and ($Uplink.PSObject.Properties.Name -contains 'FallbackFrom')) {
+        return ("-UplinkAlias 锁定的 '{0}' 当前不可用，已回退自动探测（本次用 '{1}'）" -f $Uplink.FallbackFrom, $Uplink.Alias)
+    }
+    return $null
 }
 
 function Get-TailscaleState {
@@ -772,6 +796,13 @@ function Invoke-Apply {
     $ts = Get-TailscaleState
     $v4 = Get-Uplink IPv4
     $v6 = Get-Uplink IPv6
+
+    # 锁定的网卡失效、已回退自动探测：每个进程只提示一次（watch 另有按状态变化的提示）。
+    $fbNote = Get-UplinkNote $v4
+    if ($fbNote -and -not $script:UplinkFallbackLogged) {
+        Write-Log ("上行回退：{0}；换回原网卡会自动恢复。" -f $fbNote) 'WARN'
+        $script:UplinkFallbackLogged = $true
+    }
 
     if (-not $v4) { throw '找不到物理上行网卡（有默认路由、且不是 Tailscale/虚拟网卡）' }
 
@@ -1268,6 +1299,8 @@ function Show-Status {
         # 单一上行时不会去查 InterfaceMetric（省 4 秒），所以这里 metric 可能拿不到，显示成 auto
         $mf = if ($v4.Total -gt 0) { " metric=$($v4.Total)" } else { ' metric=auto' }
         Write-Host ("  IPv4           : {0} (if {1}) gw={2}{3}" -f $v4.Alias, $v4.IfIndex, $v4.NextHop, $mf)
+        $fb = Get-UplinkNote $v4
+        if ($fb) { Write-Host ("     ↳ {0}" -f $fb) -ForegroundColor Yellow }
     }
     else     { Write-Host '  IPv4           : 未找到' -ForegroundColor Yellow }
     if ($v6) { Write-Host ("  IPv6           : {0} (if {1}) gw={2}" -f $v6.Alias, $v6.IfIndex, $v6.NextHop) }
@@ -1331,7 +1364,7 @@ function Show-Status {
         Write-Host ("  微信补充网段   : 已启用（v4 {0}/{1}、v6 {2}/{3} 条已生效）" -f $okWx4, $wx4.Count, $okWx6, $wx6.Count) `
             -ForegroundColor $(if ($wxAllOk) { 'Green' } else { 'Yellow' })
     } else {
-        Write-Host ("  微信补充网段   : 未启用（清单就绪：v4 {0} / v6 {1} 条；apply -IncludeWechat 才并入）" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
+        Write-Host ("  微信补充网段   : 未启用（清单就绪：v4 {0} / v6 {1} 条；setup -IncludeWechat 才并入）" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
     }
     if (Test-Path -LiteralPath $script:StateFile) {
         $s = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json
@@ -1471,7 +1504,7 @@ function Invoke-Verify {
     if (-not $incWxV) {
         Write-Host '== 4. 微信专项断言 ==' -ForegroundColor DarkGray
         Write-Host '  未启用（默认）。工具默认只做国家级 CN 段分流；' -ForegroundColor DarkGray
-        Write-Host '  微信/公众号补充网段是可选扩展：apply -IncludeWechat 才并入，说明见 README「微信系直连」。' -ForegroundColor DarkGray
+        Write-Host '  微信/公众号补充网段是可选扩展：setup -IncludeWechat 才并入，说明见 README「微信系直连」。' -ForegroundColor DarkGray
     } else {
     Write-Host '== 4. 微信专项断言（实际连接为准，DNS 覆盖为辅）==' -ForegroundColor Cyan
 
@@ -1756,8 +1789,37 @@ function Invoke-TaskInstall {
         Write-Log ("补任务文件读权限失败（不影响运行，只是普通用户查不到）：{0}" -f $_.Exception.Message) 'WARN'
     }
 
+    # 换掉正在跑的旧 watch。Register-ScheduledTask -Force 只改任务定义，不替换已经在运行的
+    # 解释器进程 —— 那个进程会一直加载着旧脚本，直到下次重启机器。用户跑 task-install 的预期是
+    # 「应用最新配置」，所以这里显式结束旧进程、再由任务拉起，并回读新 PID 当证据。
+    $wx = {
+        param($Odd)
+        @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessId -ne $Odd -and ($_.Name -eq 'pwsh.exe' -or $_.Name -eq 'powershell.exe') -and
+            $_.CommandLine -and $_.CommandLine -match '-Action\s+watch' -and $_.CommandLine -match 'tailnetsplit\.ps1'
+        })
+    }
+    $oldWatch = & $wx $PID
+    foreach ($p in $oldWatch) {
+        Write-Log ("结束旧 watch 进程 PID {0}（不结束的话它会一直跑旧脚本，直到重启机器）" -f $p.ProcessId)
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($oldWatch.Count -gt 0) { Start-Sleep -Seconds 2 }
+    Start-ScheduledTask -TaskName 'TailnetSplit' -ErrorAction SilentlyContinue
+    $newWatch = @()
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Seconds 1
+        $newWatch = & $wx $PID
+        if ($newWatch.Count -gt 0) { break }
+    }
+    if ($newWatch.Count -gt 0) {
+        Write-Log ("watch 已用新脚本拉起（PID {0}）" -f (($newWatch | ForEach-Object { $_.ProcessId }) -join ', '))
+    } else {
+        Write-Log '没能确认新 watch 起来：跑 status 看「开机守护任务」，或管理员终端 Start-ScheduledTask -TaskName TailnetSplit。' 'WARN'
+    }
+
     if ($uplinkName) {
-        Write-Log ("已锁定上行网卡：{0}（开机后 SYSTEM 环境直接用它，不再自动探测；换网卡后重跑 task-install 即可）" -f $uplinkName)
+        Write-Log ("已锁定上行网卡：{0}（开机后 SYSTEM 环境直接用它；万一它不可用，watch 会自动回退探测别的网卡，换回来也会自动切回）" -f $uplinkName)
     } else {
         Write-Log '当前探测不到 IPv4 上行，任务未锁定网卡，开机后由 watch 自动探测。' 'WARN'
     }
@@ -1802,6 +1864,7 @@ function Invoke-Watch {
     $pausedLogged = $false
     $noUplinkLogged = $false
     $noV6Logged = $false
+    $noFbLogged = $false
     $lastKillAttempt = [datetime]::MinValue
     $fails = 0
     $sleep = $IntervalSeconds
@@ -1824,6 +1887,14 @@ function Invoke-Watch {
                 continue
             }
             if ($noUplinkLogged) { Write-Log '物理上行恢复，继续守护'; $noUplinkLogged = $false; $last = '' }
+            # 锁定的上行（-UplinkAlias）失效、已回退自动探测：只在状态变化时提示一次，
+            # 否则换了网卡的这台机器会每个巡检周期刷一行。
+            $fbNote = Get-UplinkNote $v4
+            if ($fbNote) {
+                if (-not $noFbLogged) { Write-Log ("上行回退：{0}；换回原网卡会自动恢复。" -f $fbNote) 'WARN'; $noFbLogged = $true; $last = '' }
+            } elseif ($noFbLogged) {
+                Write-Log '锁定的上行已恢复，切回锁定网卡'; $noFbLogged = $false; $last = ''
+            }
             # IPv6 是可选能力：无 IPv6 网关时只降级处理 IPv4，并且只在状态变化时提示一次。
             # Get-Uplink 本身不再写日志（它每分钟会被调用多次），避免日志被重复 INFO 刷屏。
             if ($v6) {
@@ -2191,7 +2262,7 @@ function Show-Help {
     Write-Host ''
 
     Write-Host '  【计划任务】' -ForegroundColor $c
-    Write-Host '    task-install     注册开机任务 TailnetSplit（自动锁定当前上行网卡）' -ForegroundColor $w
+    Write-Host '    task-install     注册开机任务 TailnetSplit（锁定当前上行网卡；顺手换掉正在跑的旧 watch）' -ForegroundColor $w
     Write-Host '    task-remove      删除该任务' -ForegroundColor $w
     Write-Host '    ※ 任务以 SYSTEM 身份运行，普通权限下 Get-ScheduledTask / schtasks 查不到它，' -ForegroundColor DarkGray
     Write-Host '      这不是没装上。确认装没装用 status，或管理员终端看 taskschd.msc。' -ForegroundColor DarkGray
@@ -2203,7 +2274,8 @@ function Show-Help {
     Write-Host '    -NoProbe                verify 时跳过发 HTTP 请求那一步' -ForegroundColor $w
     Write-Host '    -IntervalSeconds 30     watch 轮询间隔（秒）' -ForegroundColor $w
     Write-Host '    -AutoUnlock             watch 发现被拦就自动解锁（task-install 自动带上）' -ForegroundColor $w
-    Write-Host '    -UplinkAlias "Wi-Fi 2"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定）' -ForegroundColor $w
+    Write-Host '    -UplinkAlias "Wi-Fi 2"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定；' -ForegroundColor $w
+    Write-Host '                            锁定的网卡不可用时自动回退探测，日志会提示一次）' -ForegroundColor DarkGray
     Write-Host '    -DnsServers 223.5.5.5   换国内解析器（逗号分隔）' -ForegroundColor $w
     Write-Host '    -LegacyNetsh            路由读写退回 netsh（慢 10~30 倍，仅排查用）' -ForegroundColor $w
     Write-Host '    -IncludeWechat          并入微信/公众号补充网段（默认关闭；取舍记进 state.json）' -ForegroundColor $w

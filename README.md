@@ -10,10 +10,12 @@
 |---|---|
 | Windows 10 / 11 | 路由写入与 WFP 接口都是 Windows 原生 API |
 | Tailscale 已登录，且**已启用 exit node** | 没有 exit node 就没有分流的意义，`setup` 会直接拒绝执行 |
-| 管理员权限 | 写路由表、结束 killswitch 子进程都需要。脚本会自己弹 UAC |
+| 管理员权限 | 写路由表、结束 killswitch 子进程都需要。脚本会自己弹 UAC；点「是」之后新窗口跑完会自己关掉，**结果会回显在你当前这个终端里**（日志尾部 + `✓ 已完成` / `✗ 失败（退出码 N）`），不用再去别处确认 |
 | PowerShell 5.1 及以上 | 系统自带的 `powershell.exe` 就行，不必装 PowerShell 7 |
 
-还有一个不算前提但必须知道的事：exit node 开着时，wireguard-windows 会拉起 **killswitch**，按出站网卡拦截非隧道流量。要么应用 `patches/` 里的补丁，要么用 `-Action unlock` 临时关掉。**只加路由、不动 killswitch，一定失败**（`WSAEACCES 10013`）。`setup` 会自动处理这一步。
+还有一个不算前提但必须知道的事：exit node 开着时，wireguard-windows 会拉起 **killswitch**，按出站网卡拦截非隧道流量。**只加路由、不动 killswitch，一定失败**（`WSAEACCES 10013`）。
+
+所以完整方案是两件事：Tailscale 侧打一个 1 行补丁（`patches/`，让 exit node 存在时不再装 killswitch），本脚本在 Windows 侧写国内路由。**只想先用起来的话，这两件都不用你操心**：`setup` 检测到被拦会自动解锁（等价于 `-Action unlock`），补丁只在「要开机长期稳定、不想每次都解锁」时才需要 —— 细节在读完后文「二、怎么发现的」再看。
 
 ## 三分钟上手
 
@@ -56,9 +58,10 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 - **DNS 默认不分域**：国内域名会解析到海外边缘（例如 baidu → `103.235.46.96`），站点仍经 exit node 访问，慢但能开。可选 `dns-domestic`，代价是 `223.5.5.5` 不可达时单次查询卡 16.6 秒且不回退。
 - **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
-- **微信系补充网段默认不启用**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成，属于可选扩展，`apply -IncludeWechat` 才并入。它同样是快照，微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见 5.8 节）。
+- **微信系补充网段默认不启用**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成，属于可选扩展，`setup -IncludeWechat`（或 `apply -IncludeWechat`）才并入。它同样是快照，微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见 5.8 节）。
 - **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
-- **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾，但它**必须真的重启过**才能加载新脚本；`status` 出现「N 条存在但下一跳过期」就是这个信号。
+- **`task-install` 会锁定当前上行网卡**：多网卡机器上防止 SYSTEM 环境挑到没插线的那块。锁定的网卡一旦不可用（笔记本从酒店 Wi-Fi 换到公司有线、或手动关了 Wi-Fi），`watch` 会自动回退探测别的网卡并提示一次，换回来也会自动切回 —— 不必急着重装任务。
+- **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾；`status` 出现「N 条存在但下一跳过期」就是这个信号。换了脚本文件之后要让它生效，**重跑一次 `task-install` 就行**（它会结束旧 `watch` 进程再由任务拉起新的；只改文件不重装的话，内存里那个进程还是旧代码，直到重启机器）。
 
 > **读法建议**：「一～四」是结论、数据流、上手、命令表；「五、DNS」解释为什么默认不做分域；「九～十一」是限制与实测证据；「十二」是排错与还原；「十五」是性能优化过程。只想用的话，前四节加十二节够了。
 
@@ -98,7 +101,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 
 
-1. **完整方案 = 两件东西**：
+**完整方案 = 两件东西**：
 
 * **① Tailscale 侧**：一个 1 行的补丁，让 exit node 存在时不再装 killswitch（`patches/`）。
 
@@ -369,7 +372,8 @@ www.bilibili.com  -> 183.232.239.21, 120.240.224.12      ← 国内
 
 > **默认关闭。** 这一节描述的补充网段（`data/wechat-extra-v4.txt` / `-v6.txt`）属于**可选扩展**：
 > 本工具的主体是「国家级 CN 段」分流，微信清单是针对某个 App 的解析快照，会过期、也带个人取舍，
-> 所以不再无条件塞进主清单。要启用：`apply -IncludeWechat`；关闭：`apply -IncludeWechat:$false`
+> 所以不再无条件塞进主清单。要启用：`setup -IncludeWechat`（`apply -IncludeWechat` 同样有效，
+> 区别只是前者还会顺带做前提检查）；关闭：`apply -IncludeWechat:$false`
 > （关闭时会把已写入的补充路由一并摘掉）。开关记在 `state.json` 的 `includeWechat` 里，
 > 之后 `setup` / `apply` / `watch` 不带开关就沿用上次的选择；`task-install` 刻意**不**把这个开关写进
 > 任务参数（两处都记就成了两个真相源，任务里写着 `-IncludeWechat` 的话，之后 `apply -IncludeWechat:$false`

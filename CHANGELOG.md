@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## v1.1.1 — 2026-12-22
+
+**体验修复：锁定的上行失效不再打死 watch；`task-install` 会换掉旧 watch 进程**
+
+- `Get-Uplink`：`-UplinkAlias` 锁定的网卡不存在、或该族没有网关时，**回退自动探测**而不是 `throw`。旧实现里这个 `throw` 落在 watch 主循环的 `try` 内 → 每轮异常、指数退避到 300 秒，**连 IPv4 分流一起停摆**，路由还指着已经失效的网关。锁定本意只是防「SYSTEM 环境把没插线的那块当成上行」，不该变成硬约束。回退时在候选对象上挂 `FallbackFrom`，由调用方按「状态变化」提示一次：`watch` 只在切入/切回时各打一行，`apply` 每个进程最多一行，`status` 在 `IPv4` 行下面显示 `↳ -UplinkAlias 锁定的 '…' 当前不可用，已回退自动探测（本次用 '…'）`。
+- 自动探测段抽成独立函数 `Get-UplinkAuto`，锁定路径与自动路径复用同一套判据，避免两处逻辑漂移。
+- `task-install`：注册任务后**结束正在跑的旧 `watch` 进程并由任务重新拉起**，再回读新 PID 写日志。`Register-ScheduledTask -Force` 只改任务定义，不替换已运行的解释器进程 —— 那个进程会一直加载着旧脚本直到重启机器，用户以为「应用最新配置」其实没有。找不到旧进程时也会 `Start-ScheduledTask` 一次，确认不到新 PID 则给 WARN。
+- 文档：`-IncludeWechat` 统一写成 `setup -IncludeWechat`（并注明 `apply -IncludeWechat` 等效）；「已知限制」补 `task-install` 锁网卡的取舍与自动回退；「换 Wi-Fi 要跑 apply」那条改成「换脚本后重跑 `task-install` 即可，不必重启机器」；「前提」表格补一句「提权窗口跑完会自己关，结果回显在当前终端」；`patches/` 段前置一句「只想先用起来的话，补丁不用管，`setup` 会自动解锁」；修正一处单条有序列表的排版残骸。
+
+实测（同一台机器）：
+
+| 场景 | 结果 |
+|---|---|
+| `status -UplinkAlias "不存在的网卡"` | 不再报错退出；显示实际探测到的上行，并在下面一行给出回退说明 |
+| `apply -UplinkAlias "不存在的网卡"` | 正常写入（用自动探测到的网卡），日志 `上行回退：…` 只出现一次 |
+| 重跑 `task-install` | 日志先 `结束旧 watch 进程 PID …`，随后 `watch 已用新脚本拉起（PID …）`；回读进程创建时间已更新 |
+| 默认 `status` / `apply`（锁定网卡可用时） | 行为与 v1.1.0 完全一致，无额外日志 |
+| `setup -IncludeWechat` / `setup -IncludeWechat:$false` | 4310/1830 与 4288/1827，两个方向都对（此前文档只写了 `apply -IncludeWechat`，实际 `setup` 一直可用） |
+
 ## v1.1.0 — 2026-12-22
 
 **微信系补充网段改为显式开关（默认关闭）**
