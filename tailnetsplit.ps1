@@ -122,7 +122,7 @@ $script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
 # 单写者锁。存在感极低（0 字节、进程退出由内核自动释放），但它是「路由表 + state.json
 # 只能有一个写者」的唯一屏障。绝不删除这个文件：删了再建会引入删-重建竞态。
 $script:LockFile  = Join-Path $StateDir '.lock'
-$script:Version = '1.2.1'
+$script:Version = '1.2.2'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -1418,7 +1418,7 @@ function Invoke-PauseByExitNode {
     }
 
     # 已经是「exit node 关闭 + 已摘干净」的状态：不重复记账。
-    # 否则每跑一次 apply 都会重写 state 并把 pausedAt 刷成当前时间，status 里「已于 X 摘除」的时间会一直漂移，
+    # 否则每执行一次 apply 都会重写 state 并把 pausedAt 刷成当前时间，status 里「已于 X 摘除」的时间会一直漂移，
     # 「什么时候摘的」这个信息就废了。
     if ($st.pausedByExitNode -and ($n4 + $n6) -eq 0) { return }
 
@@ -1761,7 +1761,7 @@ function Show-Status {
         if ($wrong4.Count -gt 0) {
             $hops = ($wrong4 | ForEach-Object { "if {0} gw {1}" -f $table[$_].ifIndex, (Format-NextHop $table[$_].NextHop) } |
                 Sort-Object -Unique) -join '、'
-            Write-Host ("                   其中 {0} 条存在但下一跳过期（{1}）—— 换过网络的话，跑一次 apply 会先摘旧的再写" -f $wrong4.Count, $hops) -ForegroundColor Yellow
+            Write-Host ("                   其中 {0} 条存在但下一跳过期（{1}）；换过网络时，执行一次 apply 会先摘除旧路由再写入" -f $wrong4.Count, $hops) -ForegroundColor Yellow
         }
     }
     if ($v6) {
@@ -1807,8 +1807,8 @@ function Show-Status {
         if ($s.appliedAt) {
             $atTxt = $s.appliedAt
             if ($r3Paused -and $s.pausedAt) {
-                # 暂停后不会再写，appliedAt 是暂停前那次的 —— 不注一句就成了「刚写过却没生效」
-                $atTxt = '{0}（{1} exit node 关闭后已暂停，这是暂停前最后一次）' -f $s.appliedAt, ([datetime]$s.pausedAt).ToString('yyyy-MM-dd HH:mm:ss')
+                # 暂停后不再写入，appliedAt 是暂停前那次的记录
+                $atTxt = '{0}（{1} exit node 关闭后暂停，此为暂停前最后一次写入）' -f $s.appliedAt, ([datetime]$s.pausedAt).ToString('yyyy-MM-dd HH:mm:ss')
             }
             Write-Host ("  上次写入       : {0}" -f $atTxt)
         }
@@ -2088,7 +2088,7 @@ function Invoke-Verify {
         }
     }
     if ($r3Paused) {
-        Write-Host '  ↳ 已按「exit node 关闭自动摘路由」暂停：上面「走物理」是预期状态，不是补充清单没生效。' -ForegroundColor DarkGray
+        Write-Host '  ↳ 已按「exit node 关闭自动摘路由」暂停：以上「走物理」为预期结果，不代表补充清单未生效。' -ForegroundColor DarkGray
     }
 
     }
@@ -2104,12 +2104,12 @@ function Invoke-Verify {
     $covRows = New-Object System.Collections.Generic.List[object]
     $v6 = Get-Uplink IPv6
     if ($r3Paused) {
-        Write-Host '  已跳过：exit node 未启用，国内路由已按 R3 自动摘除。这一节判的是「内核会不会选我们写的那条」，' -ForegroundColor DarkGray
-        Write-Host '  路由都不在表里，判据不成立 —— 此时内核必然走物理默认路由，硬跑出来的「全部命中」是假绿灯。' -ForegroundColor DarkGray
+        Write-Host '  已跳过：exit node 未启用，国内路由已按 R3 自动摘除。本段判定的是「内核是否选用本工具写入的路由」，' -ForegroundColor DarkGray
+        Write-Host '  路由不在表中时该判据恒为真，核对结果不具备判别力。' -ForegroundColor DarkGray
     } elseif (-not $exitOn) {
         # exit node 没接管、state 又没记暂停：要么是 -Force 硬铺的，要么 state 丢了
         Write-Host '  已跳过：exit node 未接管默认路由 —— 内核本来就走物理网卡，这一节判据恒真，跑出来没有意义。' -ForegroundColor DarkGray
-        Write-Host '  条数看第 6 节；要恢复分流，重开 exit node 或跑一次 apply。' -ForegroundColor DarkGray
+        Write-Host '  条数结论不受影响；恢复分流：重开 exit node，或执行一次 apply。' -ForegroundColor DarkGray
     } elseif (-not $api) {
         Write-Host '  已跳过（IP Helper API 不可用，或用了 -LegacyNetsh）：这节要逐条问内核，netsh 慢到不可用' -ForegroundColor DarkGray
     } else {
@@ -2209,14 +2209,14 @@ function Invoke-Verify {
     }
 
     if ($r3Paused -and -not $exitOn) {
-        # 这是「工具按设计把路由摘了」，不是「路由没写全」—— 别让人去跑 apply 白费一次
-        Write-Host ("  判定    ✅ 已按「exit node 关闭自动摘路由」暂停：国内 {0} 条不在表里是预期状态，重开 exit node 会自动写回" -f $cn.Count) -ForegroundColor Green
+        # 这是「工具按设计把路由摘了」，不是「路由没写全」—— 不应引导用户执行 apply
+        Write-Host ("  判定    ✅ 已按「exit node 关闭自动摘路由」暂停：国内 {0} 条路由已摘除，属预期结果；重开 exit node 后自动写回" -f $cn.Count) -ForegroundColor Green
     } elseif ($r3Paused) {
         if ($cn.Count -gt 0 -and $okCnt -ge $cn.Count) {
-            # state 说暂停、实际路由都在：以实测为准，别把「已经好了」说成「还没写回」
-            Write-Host ("  判定    ✅ 分流已恢复（{0}/{0} 条在位）—— state 里还留着暂停标记，下一轮 apply 会清掉" -f $cn.Count) -ForegroundColor Green
+            # state 记着暂停、实际路由全在：以实测为准
+            Write-Host ("  判定    ✅ 分流已恢复（{0}/{0} 条在位）；state 内暂停标记尚未清除，下一轮 apply 会覆盖" -f $cn.Count) -ForegroundColor Green
         } else {
-            Write-Host ("  判定    ⏳ exit node 已经回来了，但国内路由还没写回（{0}/{1}）—— watch 下一轮会自动写；急就跑一次 apply" -f $okCnt, $cn.Count) -ForegroundColor Yellow
+            Write-Host ("  判定    ⏳ exit node 已恢复，国内路由尚未写回（{0}/{1}）；watch 下一轮自动写回，需立即恢复可执行一次 apply" -f $okCnt, $cn.Count) -ForegroundColor Yellow
         }
     } elseif ($dom -and $overseas -and $dom.Ok -and $overseas.Ok) {
         if ($okCnt -eq 0) {
@@ -2245,9 +2245,10 @@ function Invoke-Verify {
                 }
             }
             if ($probeIf -ge 0 -and ($names[$probeIf] -match 'Tailscale')) {
-                Write-Host ("  判定    ⚠ 本次「国内」探针无效：{0} 解析到 {1}，这个地址不在国内路由内，请求本身走了 exit node" -f $probeHost, $probeIp) -ForegroundColor Yellow
-                Write-Host '          不是 exit node 没接管 —— 别按那句改。看第 3 节「物理链路自检」，那里是纯 IP 直连、不经 DNS。' -ForegroundColor Yellow
-                Write-Host '          想让这类域名也直连：把域名加进 data\cn-domains.txt，或开 dns-domestic（223.5.5.5 单点风险见 README）。' -ForegroundColor Yellow
+                Write-Host ("  判定    ⚠ 国内探针未命中预期路径：{0} 解析至 {1}，该地址不在国内清单内，命中默认路由（exit node）" -f $probeHost, $probeIp) -ForegroundColor Yellow
+                Write-Host '          成因：端点由 CDN 承载，解析结果取决于当前 DNS；物理网卡采用境外解析器时，就近节点落在海外。' -ForegroundColor Yellow
+                Write-Host '          影响：本次出口 IP 不参与分流判定；分流是否成立，以物理链路直连结果与覆盖对账为准。' -ForegroundColor Yellow
+                Write-Host '          处置：选用单 A 记录、解析落在国内的端点（主端点即按此标准选取）。' -ForegroundColor Yellow
             } else {
                 Write-Host '  判定    ⚠ 路由已写但两个方向出口 IP 相同：exit node 没真正接管默认路由，或它与家宽是同一条出口线路' -ForegroundColor Yellow
             }
@@ -2258,10 +2259,10 @@ function Invoke-Verify {
         Write-Host '  判定    ❌ 配置对但走不通：killswitch 仍在拦物理链路，国内流量实际出不去' -ForegroundColor Red
     } elseif ($dom -and (-not $dom.Ok)) {
         # 以前这里什么都不说，只留下「下一步 apply」—— 把「探针端点挂了」误导成「路由没写」
-        Write-Host ("  判定    ⚠ 国内出口一个端点都没测通：{0}" -f $dom.Error) -ForegroundColor Yellow
-        Write-Host '          第 3 节物理链路是通的（纯 IP 直连），所以这多半是回显端点自己不通，不是分流写错。' -ForegroundColor Yellow
+        Write-Host ("  判定    ⚠ 国内出口未测通：{0}" -f $dom.Error) -ForegroundColor Yellow
+        Write-Host '          物理链路直连正常，故障更可能出在查询端点一侧，而非分流配置。' -ForegroundColor Yellow
     } elseif ($dom -and $dom.Ok -and $okCnt -lt $cn.Count) {
-        Write-Host ("  判定    ⚠ 国内能出去，但路由没写全（{0}/{1}），跑一次 apply 补齐" -f $okCnt, $cn.Count) -ForegroundColor Yellow
+        Write-Host ("  判定    ⚠ 国内能出去，但路由没写全（{0}/{1}），执行一次 apply 补齐" -f $okCnt, $cn.Count) -ForegroundColor Yellow
     }
 
     # 下一步建议：只在确实还没配好、或用户主动跳过实测时给，避免每次唠叨
@@ -2270,7 +2271,7 @@ function Invoke-Verify {
     } elseif ($okCnt -eq 0) {
         Write-Host '  下一步  tailnetsplit.ps1 apply（需管理员）写入国内路由' -ForegroundColor Yellow
     } elseif ($okCnt -lt $cn.Count) {
-        Write-Host '  下一步  再跑一次 apply 补齐差量' -ForegroundColor Yellow
+        Write-Host '  下一步  再次执行 apply 补齐差量' -ForegroundColor Yellow
     } elseif ($NoProbe) {
         Write-Host '  下一步  verify（去掉 -NoProbe）看两个方向的真实公网 IP' -ForegroundColor DarkGray
     }
@@ -2286,7 +2287,7 @@ function Invoke-Log {
     <# 看日志尾部。排查时真正有用的是 [WARN] / [ERROR] 那几行，所以按级别上色。 #>
     if (-not (Test-Path -LiteralPath $script:LogFile)) {
         Write-Host ("还没有日志文件：{0}" -f $script:LogFile) -ForegroundColor Yellow
-        Write-Host '跑一次 status / apply 就会生成。'
+        Write-Host '执行一次 status / apply 就会生成。'
         return
     }
     $take = [Math]::Max(1, $Lines)
