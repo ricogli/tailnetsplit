@@ -126,7 +126,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | `off` | 摘掉全部国内路由，watch 转为空转 | 秒级 |
 | `panic` | 停 Tailscale 服务，瞬时回到全网直连 | 1 秒 |
 
-## 已知限制
+## 日常注意事项
 
 - **DNS 默认不分域**：国内域名会解析到海外边缘（例如 baidu → `103.235.46.96`），站点仍经 exit node 访问，慢但能开。可选 `dns-domestic`，代价是 `223.5.5.5` 不可达时单次查询卡 16.6 秒且不回退。
 - **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
@@ -135,6 +135,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 - **`task-install` 会锁定当前上行网卡**：多网卡机器上防止 SYSTEM 环境挑到没插线的那块。锁定的网卡一旦不可用（笔记本从酒店 Wi-Fi 换到公司有线、或手动关了 Wi-Fi），`watch` 会自动回退探测别的网卡并提示一次，换回来也会自动切回 —— 不必急着重装任务。
 - **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾；`status` 出现「N 条存在但下一跳过期」就是这个信号。换了脚本文件之后要让它生效，**重跑一次 `task-install` 就行**（它会结束旧 `watch` 进程再由任务拉起新的；只改文件不重装的话，内存里那个进程还是旧代码，直到重启机器）。
 - **关掉 exit node 会自动摘路由**：没开 exit node 时国内本来就走本地，本工具会把自己写进去的那 6k 条摘掉（`apply` 立即，`watch` 一轮内），`status` 显示「暂停原因」，exit node 回来再自动写回。这是唯一会主动删系统路由的状态，认领判据是「前缀 + (网卡, 下一跳)」，代价与边界见 [docs/internals.md](docs/internals.md) 的固有边界第 6 条。
+
+> 机制层面的固有边界（补丁会被 Tailscale 升级覆盖、物理链路没有 IPv6 时国内 v6 仍走 exit node、killswitch 关掉后不再防泄漏、`verify` 出口探针只测 IPv4）见 [docs/internals.md](docs/internals.md) 的「固有边界」。
 
 > **深入阅读**：命令、验证与还原留在本文；其余按需跳转 —— DNS 为什么默认不做 → [docs/dns.md](docs/dns.md)；排错手册 → [docs/troubleshooting.md](docs/troubleshooting.md)；实测数据与性能 → [docs/measurements.md](docs/measurements.md)；实现细节与固有边界 → [docs/internals.md](docs/internals.md)；架构选型 → [docs/architecture-options.md](docs/architecture-options.md)。
 
@@ -276,22 +278,9 @@ patches\*.patch             Tailscale 补丁（关 killswitch）
 state\                      运行状态、日志、编译产物（已在 .gitignore）
 ```
 
+`data\` 的两个 CIDR 清单（约 105KB）和 `cn-domains.txt` 都随仓库走，克隆下来直接能 `apply`，不必先联网拉清单；CIDR 想更新就 `tools\update-cn-list.ps1`，域名清单直接编辑 `data\cn-domains.txt` 后重跑 `dns-domestic`（仅在启用分域时）。
 
-## 仓库
-
-已初始化为 git 仓库，分支 `main`，含一次初始提交（12 个文件）。
-
-
-
-```
-# 推到你自己的仓库
-git remote add origin git@github.com:<你的账号>/tailnetsplit.git
-git push -u origin main
-```
-
-三条入库约定：
-
-
+三条入库约定（都是为了保证别人 clone 下来就能用）：
 
 1. `.gitattributes` 写 `* text=auto eol=lf`，**强制 LF 入库**。原因是 `patches\*.patch` 一旦被 CRLF 污染，在别人的 Linux/macOS 或 WSL 上 `git apply` 就有概率失败；`.ps1` 用 LF 对 PowerShell 5.1 和 7 都没有影响（已实测）。
 
@@ -300,9 +289,3 @@ git push -u origin main
 3. 仓库里的内网地址是**脱敏后的占位值**：网段用 RFC 5737 文档地址（`192.0.2.0/24`）、tailnet 用 `example-tailnet.ts.net`、出口节点用 `exit-node`。照着数字抄不会通，但结论和判断依据不受影响。`verify` 里的出口节点 IP 是运行时从 `tailscale status --json` 取的，代码里没有写死。
 
 许可证：MIT（见 `LICENSE`）。
-
-`data\` 的两个 CIDR 清单（约 105KB）和 `cn-domains.txt` 都随仓库走，克隆下来直接能 `apply`，不必先联网拉清单；CIDR 想更新就 `tools\update-cn-list.ps1`，域名清单直接编辑 `data\cn-domains.txt` 后重跑 `dns-domestic`（仅在启用分域时）。
-
-
-
-***
