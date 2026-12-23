@@ -2,6 +2,18 @@
 
 在 Windows 上开着 Tailscale exit node，但让**中国大陆目的地**走本地物理链路，其余流量继续走出口节点。
 
+> **In English** — TailnetSplit keeps a Windows machine on a Tailscale exit node
+> while sending mainland-China destinations over the local physical link.
+>
+> The non-obvious part: `wireguard-windows` installs a killswitch on the outbound
+> adapter whenever an exit node is active, so writing routes alone is blocked.
+> Either release that killswitch at run time, or patch Tailscale so it stops
+> installing one — a route-only script fails for exactly this reason.
+>
+> The Chinese body below is the reference: commands, measured numbers and
+> per-symptom fixes live there, with `docs/` for DNS, measurements, internals and
+> troubleshooting.
+
 > 所有结论都基于一台 Windows 11 测试机实测（Tailscale 1.106.6），实测方法和原始数据见 [docs/measurements.md](docs/measurements.md)。
 
 ## 前提
