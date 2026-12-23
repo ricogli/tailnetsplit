@@ -2,7 +2,7 @@
 
 在 Windows 上开着 Tailscale exit node，但让**中国大陆目的地**走本地物理链路，其余流量继续走出口节点。
 
-> 所有结论都基于一台 Windows 11 测试机实测（Tailscale 1.106.6），实测方法和原始数据见「十、实测记录」。
+> 所有结论都基于一台 Windows 11 测试机实测（Tailscale 1.106.6），实测方法和原始数据见 [docs/measurements.md](docs/measurements.md)。
 
 ## 前提
 
@@ -15,7 +15,7 @@
 
 还有一个不算前提但必须知道的事：exit node 开着时，wireguard-windows 会拉起 **killswitch**，按出站网卡拦截非隧道流量。**只加路由、不动 killswitch，一定失败**（`WSAEACCES 10013`）。
 
-所以完整方案是两件事：Tailscale 侧打一个 1 行补丁（`patches/`，让 exit node 存在时不再装 killswitch），本脚本在 Windows 侧写国内路由。**只想先用起来的话，这两件都不用你操心**：`setup` 检测到被拦会自动解锁（等价于 `-Action unlock`），补丁只在「要开机长期稳定、不想每次都解锁」时才需要 —— 细节在读完后文「二、怎么发现的」再看。
+所以长期稳定需要两件事：Tailscale 侧打一个 1 行补丁（`patches/`，让 exit node 存在时不再装 killswitch），本脚本在 Windows 侧写国内路由。**只想先用起来的话，这两件都不用你操心**：`setup` 检测到被拦会自动解锁（等价于 `-Action unlock`），补丁只在「要开机长期稳定、不想每次都解锁」时才需要 —— 细节见后文「先给结论」。
 
 ## 三分钟上手
 
@@ -33,7 +33,41 @@ pwsh -File .\tailnetsplit.ps1 verify
 pwsh -File .\tailnetsplit.ps1 task-install
 ```
 
-忘了命令跑 `help`；想先看它打算做什么，加 `-DryRun`。更细的步骤、三个防呆、可选的 DNS 分域，见「三、快速开始」。
+`setup` 内部按「前提检查 → 写路由」执行，任一步失败都会停下并说清原因。忘了命令跑 `help`；想看它打算做什么，先加 `-DryRun`：
+
+```
+pwsh -File .\tailnetsplit.ps1 setup -DryRun
+```
+
+### 如果你想一步步来
+
+顺序也不会踩坑 —— `apply` 检测到 killswitch **会自动解锁再继续**，不必先记着跑 `unlock`：
+
+```
+# 0）刷新国内清单（可选，仓库默认已带快照）
+pwsh -File .\tools\update-cn-list.ps1
+
+# 1）看现状（不需要管理员）
+pwsh -File .\tailnetsplit.ps1 status
+pwsh -File .\tailnetsplit.ps1 verify
+
+# 2）写路由。killswitch 在拦？脚本自己会解开，不用你先 unlock
+pwsh -File .\tailnetsplit.ps1 apply
+
+# 3）开机常驻（任务带 -AutoUnlock，重启后自己恢复）
+pwsh -File .\tailnetsplit.ps1 task-install
+
+# 可选、有单点风险：把国内域名解析回国内 IP（详见 [docs/dns.md](docs/dns.md)，默认不做）
+# pwsh -File .\tailnetsplit.ps1 dns-domestic
+```
+
+### 三个防呆（都是实测过的）
+
+| 你可能犯的错 | 现在会怎样 |
+| --- | --- |
+| 忘了 unlock，直接 `apply` | 自动解锁后继续写，不报错。日志里有一行 `检测到 killswitch 拦截…自动解锁后再写路由` |
+| 只写路由、没做 DNS 分域 | 默认就是这个状态：`apply` 会提示国内域名解析到海外边缘（主动取舍，不是故障） |
+| 没开 exit node 就跑 `apply`，或者关着分流就把 exit node 关了 | 自动把本工具写进去的国内路由摘掉（`PAUSED` 手动停用时另当别论，它优先且不被改写），exit node 回来再自动写回；`status` 会显示一行「暂停原因：exit node 未启用…」。确实要在 exit node 关闭期间铺路，用 `apply -Force` |
 
 ## 怎么确认生效
 
@@ -45,7 +79,45 @@ pwsh -File .\tailnetsplit.ps1 task-install
 判定     : 分流生效
 ```
 
-两个 IP 相同，说明国内路由没命中，回到「十二、观测与还原」逐项排查。
+`setup` 完成后 `verify` 的期望输出（节选）：
+
+```
+== 1. 路由命中 ==
+  223.5.5.5         国内    Wi-Fi 2 (if 17)         192.0.2.1            ← 绿灯
+  1.1.1.1           海外    Tailscale (if 47)       100.100.100.100     ← 绿灯
+
+== 2. 实测出口 ==
+  国内       https://myip.ipip.net     203.0.113.45    312 ms          ← 家宽的公网 IP
+  海外       https://api.ipify.org     198.51.100.7    1040 ms         ← exit node 的公网 IP
+
+== 5. 覆盖对账（内核最终会选哪条路由）==
+  抽样 200 条（v4 140 / v6 60；补充段 25 条全量）
+  结果：核对 225 条，命中物理网卡 225，被别的规则抢走 0（82 ms）
+
+== 6. 结论 ==
+  判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开
+  覆盖    核对 225 条，全部命中物理网卡
+```
+
+第 2 段会真发两个 HTTP 请求，约 2～6 秒；只想快速看路由时用 `verify -NoProbe`。
+
+这两个探针一律走 IPv4（自己开 socket 绑 IPv4，再按原域名做 SNI 与证书校验），并发起请求的对端按「先只有 A 记录的、后双栈的」排序 —— 双栈机器上 `HttpClient` 会优先 AAAA，而回显服务多为双栈，那样返回的是 IPv6，判「exit node 有没有接管 IPv4 默认路由」就全错了。代价是：**IPv6 方向的出口不在这个体检范围内**（本工具也不碰 IPv6 默认路由）。每个端点的失败原因都会逐条列出，不只是最后一个。
+
+第 5 段「覆盖对账」问的和前几段不是一件事：前面看「表里有没有这条」，它问「内核给这个目的地选的到底是不是这条」。更具体的 TUN / VPN 规则会把我们的条目盖掉，而路由计数仍然是满的 —— 这就是「数字全绿、流量却没走对」的来源。默认抽样 200 条（族间按清单条数分配、族内按掩码长度排序后等距取，同一参数下可复现）；`-Full` 全量（6140 条约 1.7 秒）；`-Strict` 时发现冲突返回非 0，不带则只报告。
+
+这一段的判据有个前提：**exit node 接管了默认路由**。所以 exit node 关着（或 `state` 记着 `pausedByExitNode`）时它会直接跳过并说明原因：那时内核本来就走物理网卡，路由不在本工具写入的表中，核对结果恒为「全部命中」，不具备判别力。
+
+**「路由写对了」和「真的能用」是两件事**，实测过三种状态：
+
+| 现象 | 含义 |
+| --- | --- |
+| 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | 国内域名被解析到海外边缘，请求实际走了 exit node。默认不分域时这是正常现象；要国内解析就显式跑 `dns-domestic` |
+| 路由全绿、物理链路自检 `ok`、国内 IP 是家宽 | 这才是配置成功的状态 |
+| 路由一条没写、日志说「exit node 已关闭：摘除本工具的国内路由」 | 这是正常的自动摘除：没开 exit node 时国内本来就走本地，留着 6k 条只是污染路由表。开回 exit node 后 `watch` 会自动写回（也可手动 `apply`） |
+
+两个 IP 相同，说明国内路由没命中，回到 [docs/troubleshooting.md](docs/troubleshooting.md) 逐项排查。
+
+***
 
 ## 出问题怎么还原
 
@@ -68,7 +140,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 ***
 
-## 一、先给结论
+## 先给结论
 
 
 
@@ -114,7 +186,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 ***
 
-## 二、数据流
+## 数据流
 
 
 
@@ -137,100 +209,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 ***
 
-## 三、快速开始
-
-**两条命令就能跑起来**（都可弹 UAC，不需要你记顺序）：
-
-```
-cd D:\github\tailnetsplit
-
-# 一条走完：处理 killswitch → 写 6115 条路由（DNS 分域默认不做，见 [docs/dns.md](docs/dns.md)）
-pwsh -File .\tailnetsplit.ps1 setup
-
-# 确认两个方向真的分开了
-pwsh -File .\tailnetsplit.ps1 verify
-
-# 可选：开机自启（之后就不用手动跑任何东西）
-pwsh -File .\tailnetsplit.ps1 task-install
-```
-
-`setup` 内部按「前提检查 → 写路由」执行，任一步失败都会停下并说清原因。忘了命令就 `tailnetsplit.ps1 help`。想看它打算做什么，先加 `-DryRun`：
-
-```
-pwsh -File .\tailnetsplit.ps1 setup -DryRun
-```
-
-### 如果你想一步步来
-
-顺序也不会踩坑 —— `apply` 检测到 killswitch **会自动解锁再继续**，不必先记着跑 `unlock`：
-
-```
-# 0）刷新国内清单（可选，仓库默认已带快照）
-pwsh -File .\tools\update-cn-list.ps1
-
-# 1）看现状（不需要管理员）
-pwsh -File .\tailnetsplit.ps1 status
-pwsh -File .\tailnetsplit.ps1 verify
-
-# 2）写路由。killswitch 在拦？脚本自己会解开，不用你先 unlock
-pwsh -File .\tailnetsplit.ps1 apply
-
-# 3）开机常驻（任务带 -AutoUnlock，重启后自己恢复）
-pwsh -File .\tailnetsplit.ps1 task-install
-
-# 可选、有单点风险：把国内域名解析回国内 IP（详见 [docs/dns.md](docs/dns.md)，默认不做）
-# pwsh -File .\tailnetsplit.ps1 dns-domestic
-```
-
-### 三个防呆（都是实测过的）
-
-| 你可能犯的错 | 现在会怎样 |
-| --- | --- |
-| 忘了 unlock，直接 `apply` | 自动解锁后继续写，不报错。日志里有一行 `检测到 killswitch 拦截…自动解锁后再写路由` |
-| 只写路由、没做 DNS 分域 | 默认就是这个状态：`apply` 会提示国内域名解析到海外边缘（主动取舍，不是故障） |
-| 没开 exit node 就跑 `apply`，或者关着分流就把 exit node 关了 | 自动把本工具写进去的国内路由摘掉（`PAUSED` 手动停用时另当别论，它优先且不被改写），exit node 回来再自动写回；`status` 会显示一行「暂停原因：exit node 未启用…」。确实要在 exit node 关闭期间铺路，用 `apply -Force` |
-
-`setup` 完成后 `verify` 的期望输出（节选）：
-
-```
-== 1. 路由命中 ==
-  223.5.5.5         国内    Wi-Fi 2 (if 17)         192.0.2.1            ← 绿灯
-  1.1.1.1           海外    Tailscale (if 47)       100.100.100.100     ← 绿灯
-
-== 2. 实测出口 ==
-  国内       https://myip.ipip.net     203.0.113.45    312 ms          ← 家宽的公网 IP
-  海外       https://api.ipify.org     198.51.100.7    1040 ms         ← exit node 的公网 IP
-
-== 5. 覆盖对账（内核最终会选哪条路由）==
-  抽样 200 条（v4 140 / v6 60；补充段 25 条全量）
-  结果：核对 225 条，命中物理网卡 225，被别的规则抢走 0（82 ms）
-
-== 6. 结论 ==
-  判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开
-  覆盖    核对 225 条，全部命中物理网卡
-```
-
-第 2 段会真发两个 HTTP 请求，约 2～6 秒；只想快速看路由时用 `verify -NoProbe`。
-
-这两个探针一律走 IPv4（自己开 socket 绑 IPv4，再按原域名做 SNI 与证书校验），并发起请求的对端按「先只有 A 记录的、后双栈的」排序 —— 双栈机器上 `HttpClient` 会优先 AAAA，而回显服务多为双栈，那样返回的是 IPv6，判「exit node 有没有接管 IPv4 默认路由」就全错了。代价是：**IPv6 方向的出口不在这个体检范围内**（本工具也不碰 IPv6 默认路由）。每个端点的失败原因都会逐条列出，不只是最后一个。
-
-第 5 段「覆盖对账」问的和前几段不是一件事：前面看「表里有没有这条」，它问「内核给这个目的地选的到底是不是这条」。更具体的 TUN / VPN 规则会把我们的条目盖掉，而路由计数仍然是满的 —— 这就是「数字全绿、流量却没走对」的来源。默认抽样 200 条（族间按清单条数分配、族内按掩码长度排序后等距取，同一参数下可复现）；`-Full` 全量（6140 条约 1.7 秒）；`-Strict` 时发现冲突返回非 0，不带则只报告。
-
-这一段的判据有个前提：**exit node 接管了默认路由**。所以 exit node 关着（或 `state` 记着 `pausedByExitNode`）时它会直接跳过并说明原因：那时内核本来就走物理网卡，路由不在本工具写入的表中，核对结果恒为「全部命中」，不具备判别力。
-
-**「路由写对了」和「真的能用」是两件事**，实测过三种状态：
-
-| 现象 | 含义 |
-| --- | --- |
-| 路由 `4288/4288` 全绿，但两个方向出口 IP 相同 | 国内域名被解析到海外边缘，请求实际走了 exit node。默认不分域时这是正常现象；要国内解析就显式跑 `dns-domestic` |
-| 路由全绿、物理链路自检 `ok`、国内 IP 是家宽 | 这才是配置成功的状态 |
-| 路由一条没写、日志说「exit node 已关闭：摘除本工具的国内路由」 | 这是正常的自动摘除：没开 exit node 时国内本来就走本地，留着 6k 条只是污染路由表。开回 exit node 后 `watch` 会自动写回（也可手动 `apply`） |
-
-
-
-***
-
-## 四、命令一览
+## 命令一览
 
 
 
@@ -266,7 +245,7 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 ***
 
-## 五、可选扩展：微信系直连 —— 那是路由问题，不是 DNS 问题
+## 可选扩展：微信系直连 —— 那是路由问题，不是 DNS 问题
 
 > **默认关闭。** 这一节描述的补充网段（`data/wechat-extra-v4.txt` / `-v6.txt`）属于**可选扩展**：
 > 本工具的主体是「国家级 CN 段」分流，微信清单是针对某个 App 的解析快照，会过期、也带个人取舍，
@@ -281,7 +260,7 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 ***
 
-## 六、目录
+## 目录
 
 
 
@@ -298,7 +277,7 @@ state\                      运行状态、日志、编译产物（已在 .gitig
 ```
 
 
-## 七、仓库
+## 仓库
 
 已初始化为 git 仓库，分支 `main`，含一次初始提交（12 个文件）。
 
