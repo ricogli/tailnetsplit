@@ -205,7 +205,7 @@ profiling 时发现 apply 的 10 秒里只有 1.5 秒在写路由，其余全在
 
 ### 4.3 为什么不是「把 4288 条合并成更少的条数」
 
-试过了，没戏（`state\aggregate-analysis.ps1`，纯计算不提权）：
+试过了，没戏（`tools\aggregate-analysis.ps1`，纯计算不提权，可以自己跑一遍复现）：
 
 
 

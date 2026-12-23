@@ -2723,7 +2723,7 @@ function Invoke-DnsDomestic {
 
     # 防呆：写之前先确认国内 DNS 真的可达。
     # NRPT 匹配后不会回退默认 DNS；实测黑洞状态下单次查询要 16.6 秒才失败
-    #（state/probe-nrpt-timeout.log），一旦写进去，这 {0} 个后缀等于被整个关掉。
+    #（本机日志 state/probe-nrpt-timeout.log，未入库），一旦写进去，这些后缀等于被整个关掉。
     if (-not $DryRun) {
         $t0 = Get-Date
         $reachable = Test-DnsUdp -Server $domDns -Name 'www.baidu.com' -TimeoutMs 2000

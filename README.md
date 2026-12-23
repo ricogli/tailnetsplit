@@ -279,15 +279,19 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 
 ```
-tailnetsplit.ps1            主脚本（status/apply/remove/watch/verify/unlock/lock/dns-*/task-*）
-lib\TsRouteApi.cs           路由读写：IP Helper API v2 的 P/Invoke 封装（写/删/整表快照/查最优路由）
-tools\update-cn-list.ps1    刷新并压缩国内 CIDR（无第三方依赖，IPv4/IPv6 共用 BigInteger 实现）
-data\cn-v4.txt              4288 条（IPv4）
-data\cn-v6.txt              1827 条（IPv6）
-data\cn-domains.txt         133 条国内域名后缀（仅在手动 dns-domestic 时使用）
-data\meta.json              清单来源 / 生成时间 / 条数
-patches\*.patch             Tailscale 补丁（关 killswitch）
-state\                      运行状态、日志、编译产物（已在 .gitignore）
+tailnetsplit.ps1                 主脚本（status/apply/remove/watch/verify/unlock/lock/dns-*/task-*）
+lib\TsRouteApi.cs                路由读写：IP Helper API v2 的 P/Invoke 封装（写/删/整表快照/查最优路由）
+tools\update-cn-list.ps1         刷新并压缩国内 CIDR（无第三方依赖，IPv4/IPv6 共用 BigInteger 实现）
+tools\update-wechat-extra.ps1    生成微信系补充网段（可选扩展，-IncludeWechat 才并入）
+tools\aggregate-analysis.ps1     清单合并可行性分析（只读；结论见 docs/measurements.md 4.3）
+data\cn-v4.txt                   4288 条（IPv4）
+data\cn-v6.txt                   1827 条（IPv6）
+data\cn-domains.txt              133 条国内域名后缀（仅在手动 dns-domestic 时使用）
+data\wechat-domains.txt          微信系域名清单（生成补充网段与 verify 断言共用同一份）
+data\wechat-extra-v4.txt         微信系补充网段，IPv4（另有 -v6，默认不并入）
+data\meta.json                   清单来源 / 生成时间 / 条数
+patches\*.patch                  Tailscale 补丁（关 killswitch）
+state\                           运行状态、日志、编译产物（已在 .gitignore）
 ```
 
 `data\` 的两个 CIDR 清单（约 105KB）和 `cn-domains.txt` 都随仓库走，克隆下来直接能 `apply`，不必先联网拉清单；CIDR 想更新就 `tools\update-cn-list.ps1`，域名清单直接编辑 `data\cn-domains.txt` 后重跑 `dns-domestic`（仅在启用分域时）。
