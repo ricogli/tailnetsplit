@@ -98,6 +98,12 @@ param(
     # 之后 setup / apply / watch / task-install 没带开关时沿用上次的选择。
     [switch]$IncludeWechat,
 
+    # 是否把「Phone Link / 手机连接」相关的微软云端补充网段（data\phonelink-extra-*.txt）并入国内清单。
+    # 默认关闭，与 -IncludeWechat 同构：这些段是微软 / Azure 的公共网段，同一段里可能还跑着别的
+    # 微软服务，整段拉直属个人取舍，不该在用户不知情时默认并入，也不该混进主 cn-v4 / cn-v6 清单。
+    # 显式 -IncludePhoneLink 开启，-IncludePhoneLink:$false 关闭；取舍记进 state.json 的 includePhoneLink。
+    [switch]$IncludePhoneLink,
+
     # 内部用：标记已提权
     [switch]$Elevated
 )
@@ -122,7 +128,7 @@ $script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
 # 单写者锁。存在感极低（0 字节、进程退出由内核自动释放），但它是「路由表 + state.json
 # 只能有一个写者」的唯一屏障。绝不删除这个文件：删了再建会引入删-重建竞态。
 $script:LockFile  = Join-Path $StateDir '.lock'
-$script:Version = '1.2.3'
+$script:Version = '1.2.5'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -132,6 +138,12 @@ $script:V4File    = Join-Path $DataDir 'cn-v4.txt'
 $script:WechatExtraFile = Join-Path $DataDir 'wechat-extra-v4.txt'
 $script:WechatExtraV6File = Join-Path $DataDir 'wechat-extra-v6.txt'
 $script:WechatDomainFile = Join-Path $DataDir 'wechat-domains.txt'
+# Phone Link（手机连接）补充路由：CrossDeviceService / PhoneExperienceHost / YourPhoneAppProxyHost
+# 实际连到、且未被 cn-v4 / cn-v6 覆盖的微软云端 /24（IPv6 取 /32）。
+# tools\update-phonelink-extra.ps1 采样生成。20.189.170.0/24、13.107.6.0/24 属微软 / Azure 公共段，
+# 同段里可能跑着别的微软服务，所以与微信系一样只做默认关闭的显式开关，永不进主清单。
+$script:PhoneLinkExtraFile = Join-Path $DataDir 'phonelink-extra-v4.txt'
+$script:PhoneLinkExtraV6File = Join-Path $DataDir 'phonelink-extra-v6.txt'
 $script:V6File    = Join-Path $DataDir 'cn-v6.txt'
 # DNS 分域：这些域名后缀走国内解析器，其余交给 Tailscale 的 catch-all（经 exit node）。
 $script:CnDomainFile = Join-Path $DataDir 'cn-domains.txt'
@@ -141,6 +153,10 @@ $script:CnRulePrefix = 'TailnetSplit-CN-'
 # 不传则沿用 state.json 里上次的记录；两者都没有时按「关闭」处理（见 Test-IncludeWechat）。
 $script:IncludeWechatExplicit = $PSBoundParameters.ContainsKey('IncludeWechat')
 $script:IncludeWechatValue = [bool]$IncludeWechat
+
+# Phone Link 补充网段同理：显式参数 > state.json 的 includePhoneLink > 默认关闭。
+$script:IncludePhoneLinkExplicit = $PSBoundParameters.ContainsKey('IncludePhoneLink')
+$script:IncludePhoneLinkValue = [bool]$IncludePhoneLink
 
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
@@ -312,6 +328,10 @@ function Assert-Admin {
     # 提权后的子进程收不到这个参数，只能退回 state.json 里的旧值 —— 用户的选择静默失效。
     if ($script:IncludeWechatExplicit) {
         $argList += if ($script:IncludeWechatValue) { '-IncludeWechat' } else { '-IncludeWechat:$false' }
+    }
+    # Phone Link 补充网段的开关同一条理由：不传就退回 state.json 里的旧值。
+    if ($script:IncludePhoneLinkExplicit) {
+        $argList += if ($script:IncludePhoneLinkValue) { '-IncludePhoneLink' } else { '-IncludePhoneLink:$false' }
     }
     $argList += @('-IntervalSeconds', $IntervalSeconds)
 
@@ -914,13 +934,29 @@ function Get-RouteApi {
     $script:RouteApi
 }
 
+function Get-ExtraPrefixes {
+    <# 读一份「补充网段」清单（不含 cn-v4 / cn-v6）。文件缺失时返回空数组，由调用方决定怎么提示。
+       微信系与 Phone Link 共用这一个读取口径：两份清单的格式、过滤规则、去重方式必须一致，
+       否则 apply 写进去的、status 数出来的、verify 核对的三处会各说各话。 #>
+    param(
+        [string]$File,
+        [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4'
+    )
+    if (-not (Test-Path -LiteralPath $File)) { return @() }
+    $pat = if ($Family -eq 'IPv4') { '^[0-9.]+/\d{1,3}$' } else { '^[0-9a-fA-F:.]+/\d{1,3}$' }
+    @(Get-Content -LiteralPath $File | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $pat } | Select-Object -Unique)
+}
+
 function Get-WechatExtra {
-    <# 微信系补充网段（不含 cn-v4 / cn-v6）。文件缺失时返回空数组，由调用方决定怎么提示。 #>
     param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
     $file = if ($Family -eq 'IPv4') { $script:WechatExtraFile } else { $script:WechatExtraV6File }
-    if (-not (Test-Path -LiteralPath $file)) { return @() }
-    $pat = if ($Family -eq 'IPv4') { '^[0-9.]+/\d{1,3}$' } else { '^[0-9a-fA-F:.]+/\d{1,3}$' }
-    @(Get-Content -LiteralPath $file | ForEach-Object { $_.Trim() } | Where-Object { $_ -match $pat } | Select-Object -Unique)
+    Get-ExtraPrefixes -File $file -Family $Family
+}
+
+function Get-PhoneLinkExtra {
+    param([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    $file = if ($Family -eq 'IPv4') { $script:PhoneLinkExtraFile } else { $script:PhoneLinkExtraV6File }
+    Get-ExtraPrefixes -File $file -Family $Family
 }
 
 function Get-SavedState {
@@ -939,12 +975,24 @@ function Test-IncludeWechat {
     return $false
 }
 
+function Test-IncludePhoneLink {
+    <# 这次运行是否把 Phone Link 补充网段并入国内清单。判据与优先级与微信系完全同构：
+       显式 -IncludePhoneLink / :$false > state.json 的 includePhoneLink > 默认关闭。
+       两个开关各自独立判断、各自记账 —— 关掉其中一个不许动另一个已经写进去的路由。 #>
+    if ($script:IncludePhoneLinkExplicit) { return [bool]$script:IncludePhoneLinkValue }
+    $s = Get-SavedState
+    if ($s -and ($s.PSObject.Properties.Name -contains 'includePhoneLink')) { return [bool]$s.includePhoneLink }
+    return $false
+}
+
 function Get-CnPrefixes {
     param(
         [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4',
         # 是否叠加微信系补充网段。默认不加：主体是国家级 CN 段，补充清单是特定 App 的快照，
         # 要不要用由调用方（即用户的 -IncludeWechat）决定。
-        [switch]$IncludeWechat
+        [switch]$IncludeWechat,
+        # 是否叠加 Phone Link 补充网段，口径同上（-IncludePhoneLink）。
+        [switch]$IncludePhoneLink
     )
     $file = if ($Family -eq 'IPv4') { $script:V4File } else { $script:V6File }
     if (-not (Test-Path -LiteralPath $file)) { throw "缺少数据文件 $file，先跑 tools\update-cn-list.ps1" }
@@ -953,6 +1001,10 @@ function Get-CnPrefixes {
     # 否则会出现「写进去了 verify 不认」，或者「关掉了却摘不掉」。
     if ($IncludeWechat) {
         $extra = @(Get-WechatExtra $Family)
+        if ($extra.Count -gt 0) { $prefixes = @($prefixes + $extra | Select-Object -Unique) }
+    }
+    if ($IncludePhoneLink) {
+        $extra = @(Get-PhoneLinkExtra $Family)
         if ($extra.Count -gt 0) { $prefixes = @($prefixes + $extra | Select-Object -Unique) }
     }
     $prefixes
@@ -1030,13 +1082,20 @@ function New-StateSignature {
         if (Test-Path -LiteralPath $script:WechatExtraFile) { $h += (Get-Item $script:WechatExtraFile).LastWriteTimeUtc.Ticks }
         if (Test-Path -LiteralPath $script:WechatExtraV6File) { $h += (Get-Item $script:WechatExtraV6File).LastWriteTimeUtc.Ticks }
     }
+    # Phone Link 补充清单同一条规矩：开关关着时，它刷没刷新都不该让 watch 重算。
+    $incPl = Test-IncludePhoneLink
+    if ($incPl) {
+        if (Test-Path -LiteralPath $script:PhoneLinkExtraFile) { $h += (Get-Item $script:PhoneLinkExtraFile).LastWriteTimeUtc.Ticks }
+        if (Test-Path -LiteralPath $script:PhoneLinkExtraV6File) { $h += (Get-Item $script:PhoneLinkExtraV6File).LastWriteTimeUtc.Ticks }
+    }
     $v4i = if ($V4) { $V4.IfIndex } else { 'none' }
     $v4h = if ($V4) { Format-NextHop $V4.NextHop } else { 'none' }
     $v6i = if ($V6) { $V6.IfIndex } else { 'none' }
     $v6h = if ($V6) { Format-NextHop $V6.NextHop } else { 'none' }
-    # 末位是补充网段的开关状态：切换开关本身也必须让指纹变，否则 watch 会以为「没变化」不重算。
-    '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}' -f `
-        $v4i, $v4h, $v6i, $v6h, $Ts.ExitNodeId, [int]$Ts.ExitNodeOn, $h, (Get-Date).Date.Ticks, [int]$incWx
+    # 末尾两个补充开关的状态都要进指纹：切换任一开关本身也必须让指纹变，
+    # 否则 watch 会以为「没变化」不重算，用户切完开关要等下一次拓扑变化才生效。
+    '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}' -f `
+        $v4i, $v4h, $v6i, $v6h, $Ts.ExitNodeId, [int]$Ts.ExitNodeOn, $h, (Get-Date).Date.Ticks, [int]$incWx, [int]$incPl
 }
 
 function Test-GatewayReachable {
@@ -1174,15 +1233,18 @@ function Invoke-ApplyCore {
     }
 
     $api = Get-RouteApi
-    # 微信系补充网段默认不并入：开关由 -IncludeWechat / state.json 决定（见 Test-IncludeWechat）。
+    # 补充网段默认不并入：开关由 -IncludeWechat / -IncludePhoneLink 与 state.json 决定。
+    # 两个来源各自独立：微信系（腾讯）与 Phone Link（微软云端），各自开关、各自记账，
+    # 关掉一方时只能摘自己那批，不许碰另一方的路由。
     $incWx = Test-IncludeWechat
-    $all4 = @(Get-CnPrefixes IPv4 -IncludeWechat:$incWx)
+    $incPl = Test-IncludePhoneLink
+    $all4 = @(Get-CnPrefixes IPv4 -IncludeWechat:$incWx -IncludePhoneLink:$incPl)
     $all6 = @()
-    if ($v6) { $all6 = @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx) }
+    if ($v6) { $all6 = @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx -IncludePhoneLink:$incPl) }
     $hop4 = Format-NextHop $v4.NextHop
     # 删旧路由用的 IPv6 候选：没有 IPv6 上行时 $all6 是空数组，但磁盘上的 CN v6 清单仍在，
     # 得照样取出来，否则上一轮写进去的路由一条也删不掉。
-    $del6 = if ($all6.Count -gt 0) { $all6 } else { @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx) }
+    $del6 = if ($all6.Count -gt 0) { $all6 } else { @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx -IncludePhoneLink:$incPl) }
 
     if (-not (Test-DefaultRouteOn -Family IPv4 -IfIndex ([int]$v4.IfIndex))) {
         Write-Log ("注意：{0} 不是当前 IPv4 默认路由的持有者。确认它是正确的上行，否则用 -UplinkAlias 指定。" -f $v4.Alias) 'WARN'
@@ -1234,8 +1296,21 @@ function Invoke-ApplyCore {
         if ($prev) {
             # 上一轮记下的补充网段：开关关掉、或清单刷新变小之后，这些前缀已经不在当前清单里，
             # $all4/$all6 里找不到它们，只能按 state 的记录单独摘 —— 否则会静默留在路由表里。
-            $prevExtra4 = @(if ($prev.extra4) { $prev.extra4 } else { @() })
-            $prevExtra6 = @(if ($prev.extra6) { $prev.extra6 } else { @() })
+            # 两个来源分开读：关掉 Phone Link 时按 phoneLinkExtra* 摘，不许连带微信那批。
+            $prevSrc = @(
+                [pscustomobject]@{
+                    Name  = '微信'
+                    Prev4 = @(if ($prev.extra4) { @($prev.extra4) } else { @() })
+                    Prev6 = @(if ($prev.extra6) { @($prev.extra6) } else { @() })
+                }
+                [pscustomobject]@{
+                    Name  = 'Phone Link'
+                    Prev4 = @(if ($prev.phoneLinkExtra4) { @($prev.phoneLinkExtra4) } else { @() })
+                    Prev6 = @(if ($prev.phoneLinkExtra6) { @($prev.phoneLinkExtra6) } else { @() })
+                }
+            )
+            $prevExtra4 = @($prevSrc | ForEach-Object { $_.Prev4 } | Select-Object -Unique)
+            $prevExtra6 = @($prevSrc | ForEach-Object { $_.Prev6 } | Select-Object -Unique)
             $dead4 = @($all4 + $prevExtra4 | Select-Object -Unique)
             $dead6 = @($del6 + $prevExtra6 | Select-Object -Unique)
             $handled = @{}
@@ -1267,21 +1342,26 @@ function Invoke-ApplyCore {
             # 开关从「开」切回「关」、或补充清单刷新变小：这些前缀已不在当前清单里，
             # 上面的「上行变了」也不会碰它们（上行没变时那段直接 continue）。
             # 这是「关掉就必须摘干净」的那一步，否则 ssh 不报错、路由却一直在。
+            # 按来源分别摘：关 Phone Link 只摘 phoneLinkExtra*，微信那批要原样留着。
             if (-not $handled['IPv4']) {
-                $drop4 = @($prevExtra4 | Where-Object { $all4 -notcontains $_ })
-                if ($drop4.Count -gt 0) {
+                foreach ($s in $prevSrc) {
+                    $drop4 = @($s.Prev4 | Where-Object { $all4 -notcontains $_ })
+                    if ($drop4.Count -eq 0) { continue }
                     $msg = ''
                     $n = $api::DeleteMany([string[]]$drop4, 'IPv4', [int]$v4.IfIndex, $hop4, [ref]$msg)
-                    Write-Log ("补充网段收窄（IPv4）：摘掉 {0} 条已不在清单里的路由{1}" -f $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
+                    Write-Log ("补充网段收窄（IPv4 / {0}）：摘掉 {1} 条已不在清单里的路由{2}" -f `
+                        $s.Name, $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
                     $stale = $true
                 }
             }
             if ($v6 -and -not $handled['IPv6']) {
-                $drop6 = @($prevExtra6 | Where-Object { $all6 -notcontains $_ })
-                if ($drop6.Count -gt 0) {
+                foreach ($s in $prevSrc) {
+                    $drop6 = @($s.Prev6 | Where-Object { $all6 -notcontains $_ })
+                    if ($drop6.Count -eq 0) { continue }
                     $msg = ''
                     $n = $api::DeleteMany([string[]]$drop6, 'IPv6', [int]$v6.IfIndex, (Format-NextHop $v6.NextHop), [ref]$msg)
-                    Write-Log ("补充网段收窄（IPv6）：摘掉 {0} 条已不在清单里的路由{1}" -f $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
+                    Write-Log ("补充网段收窄（IPv6 / {0}）：摘掉 {1} 条已不在清单里的路由{2}" -f `
+                        $s.Name, $n, $(if ($msg) { "（$msg）" } else { '' })) 'INFO'
                     $stale = $true
                 }
             }
@@ -1344,15 +1424,17 @@ function Invoke-ApplyCore {
     }
     $bad = ($all4.Count - $ok4) + ($all6.Count - $ok6)
     $level = if ($bad -eq 0) { 'INFO' } else { 'WARN' }
-    # 补充网段单独报一句：上面的数字是「本次实际口径」的合计数，不标出来就分不清多出来的 22 条是谁。
-    $wxNote = if ($incWx) {
-        "；微信补充：已启用（v4 {0} / v6 {1} 条，已并入上面的数字）" -f @(Get-WechatExtra IPv4).Count, @(Get-WechatExtra IPv6).Count
-    } else {
-        '；微信补充：未启用'
-    }
+    # 两个补充来源各报一句：上面的数字是「本次实际口径」的合计数，不标出来就分不清多出来的几条是谁的。
+    $wxPart = if ($incWx) {
+        '已启用（v4 {0} / v6 {1} 条，已并入上面的数字）' -f @(Get-WechatExtra IPv4).Count, @(Get-WechatExtra IPv6).Count
+    } else { '未启用' }
+    $plPart = if ($incPl) {
+        '已启用（v4 {0} / v6 {1} 条，已并入上面的数字）' -f @(Get-PhoneLinkExtra IPv4).Count, @(Get-PhoneLinkExtra IPv6).Count
+    } else { '未启用' }
+    $extraNote = '；微信补充：{0}；Phone Link 补充：{1}' -f $wxPart, $plPart
     Write-Log ("写入完成：IPv4 {0}/{1} 条已生效，IPv6 {2}/{3} 条已生效（全量核对，失败 {4} 条），写入耗时 {5:N1}s{6}{7}" -f `
         $ok4, $all4.Count, $ok6, $all6.Count, $bad, $sw.Elapsed.TotalSeconds,
-        $(if ($api) { '' } else { '（netsh 回退模式）' }), $wxNote) $level
+        $(if ($api) { '' } else { '（netsh 回退模式）' }), $extraNote) $level
     if ($bad -gt 0) { Write-Log '  有路由没写进去：多半是网关不可达或权限不足。可重跑 apply（幂等，只补差量）。' 'WARN' }
 
     $newState = [pscustomobject]@{
@@ -1373,6 +1455,10 @@ function Invoke-ApplyCore {
         # 这里记空才是真状态；继续记着会让 remove 去删一批本来就不该在表里的前缀。
         extra4     = @(if ($incWx) { Get-WechatExtra IPv4 } else { @() })
         extra6     = @(if ($incWx) { Get-WechatExtra IPv6 } else { @() })
+        # Phone Link 的段单独一项记账，与微信那批互不覆盖：关掉其中一个只摘自己这批。
+        includePhoneLink = [bool]$incPl
+        phoneLinkExtra4  = @(if ($incPl) { Get-PhoneLinkExtra IPv4 } else { @() })
+        phoneLinkExtra6  = @(if ($incPl) { Get-PhoneLinkExtra IPv6 } else { @() })
         # exit node 回来并成功写入 = 自动摘除那笔账结清了；forced 只在「-Force 顶着 exit node 关闭」时才是真
         pausedByExitNode = $false
         pausedAt   = $null
@@ -1401,12 +1487,17 @@ function Invoke-PauseByExitNode {
     }
 
     $incWx = Test-IncludeWechat
+    $incPl = Test-IncludePhoneLink
     $set4 = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($p in @(Get-CnPrefixes IPv4 -IncludeWechat:$incWx)) { [void]$set4.Add($p) }
+    foreach ($p in @(Get-CnPrefixes IPv4 -IncludeWechat:$incWx -IncludePhoneLink:$incPl)) { [void]$set4.Add($p) }
+    # state.json 里两个来源的补充网段都要补进来：摘的时候认的是「当初写没写过」，
+    # 不认「现在开关还开不开」。
     foreach ($p in @(if ($st.extra4) { @($st.extra4) } else { @() })) { [void]$set4.Add($p) }
+    foreach ($p in @(if ($st.phoneLinkExtra4) { @($st.phoneLinkExtra4) } else { @() })) { [void]$set4.Add($p) }
     $set6 = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($p in @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx)) { [void]$set6.Add($p) }
+    foreach ($p in @(Get-CnPrefixes IPv6 -IncludeWechat:$incWx -IncludePhoneLink:$incPl)) { [void]$set6.Add($p) }
     foreach ($p in @(if ($st.extra6) { @($st.extra6) } else { @() })) { [void]$set6.Add($p) }
+    foreach ($p in @(if ($st.phoneLinkExtra6) { @($st.phoneLinkExtra6) } else { @() })) { [void]$set6.Add($p) }
 
     $api  = Get-RouteApi
     $n4 = 0; $n6 = 0
@@ -1481,6 +1572,7 @@ function Invoke-PauseByExitNode {
     $pausedAt = if ($st.pausedByExitNode -and $st.pausedAt) { $st.pausedAt } else { (Get-Date).ToString('o') }
     $newState = [pscustomobject]@{
         includeWechat    = [bool]$incWx
+        includePhoneLink = [bool]$incPl
         pausedByExitNode = $true
         pausedAt         = $pausedAt
         forced           = $false
@@ -1488,6 +1580,8 @@ function Invoke-PauseByExitNode {
         uplink6          = $st.uplink6
         extra4           = @(if ($st.extra4) { @($st.extra4) } else { @() })
         extra6           = @(if ($st.extra6) { @($st.extra6) } else { @() })
+        phoneLinkExtra4  = @(if ($st.phoneLinkExtra4) { @($st.phoneLinkExtra4) } else { @() })
+        phoneLinkExtra6  = @(if ($st.phoneLinkExtra6) { @($st.phoneLinkExtra6) } else { @() })
         appliedAt        = $st.appliedAt
         total4           = 0
         total6           = 0
@@ -1549,15 +1643,20 @@ function Invoke-RemoveCore {
     $cmds = [System.Collections.Generic.List[string]]::new()
     $n4 = 0; $n6 = 0
     $api = Get-RouteApi
-    # 当前口径（启用补充网段时含微信系）+ state 里记录过的旧补充网段，两路并集才是「可能写进去的全部」
+    # 当前口径（启用补充网段时含微信系与 Phone Link）+ state 里记录过的旧补充网段，两路并集才是「可能写进去的全部」
     $incWxRm = Test-IncludeWechat
-    $all4 = @(Get-CnPrefixes IPv4 -IncludeWechat:$incWxRm)
-    $all6 = @(Get-CnPrefixes IPv6 -IncludeWechat:$incWxRm)
-    # 微信系补充清单是会刷新的快照：当初写进去的网段可能已不在当前清单里。
-    # 按 state.json 的记录补回来一起删，否则 off 之后这些路由会静默留在表里。
+    $incPlRm = Test-IncludePhoneLink
+    $all4 = @(Get-CnPrefixes IPv4 -IncludeWechat:$incWxRm -IncludePhoneLink:$incPlRm)
+    $all6 = @(Get-CnPrefixes IPv6 -IncludeWechat:$incWxRm -IncludePhoneLink:$incPlRm)
+    # 补充清单是会刷新的快照：当初写进去的网段可能已不在当前清单里。
+    # 按 state.json 的记录补回来一起删（两个来源各记一项），否则 off 之后这些路由会静默留在表里。
     if ($state) {
-        if ($state.extra4) { $all4 = @($all4 + @($state.extra4) | Select-Object -Unique) }
-        if ($state.extra6) { $all6 = @($all6 + @($state.extra6) | Select-Object -Unique) }
+        foreach ($prop in @('extra4', 'phoneLinkExtra4')) {
+            if ($state.$prop) { $all4 = @($all4 + @($state.$prop) | Select-Object -Unique) }
+        }
+        foreach ($prop in @('extra6', 'phoneLinkExtra6')) {
+            if ($state.$prop) { $all6 = @($all6 + @($state.$prop) | Select-Object -Unique) }
+        }
     }
 
     if ($api) {
@@ -1628,12 +1727,13 @@ function Invoke-RemoveCore {
     } else {
         Write-Log ("已删除 IPv4 {0} 条 / IPv6 {1} 条" -f $n4, $n6)
     }
-    # 只清路由记录，保留「补充网段开关」这一项偏好：
+    # 只清路由记录，保留「补充网段开关」这几项偏好：
     # off / remove 之后 uplink / appliedAt / extra 都必须消失（否则下次 apply 会拿旧上行去比对），
-    # 但 -IncludeWechat 是用户的配置选择，不是运行时状态，删了就得每次重新敲一遍。
+    # 但 -IncludeWechat / -IncludePhoneLink 是用户的配置选择，不是运行时状态，删了就得每次重新敲一遍。
     $keepWx = Test-IncludeWechat
+    $keepPl = Test-IncludePhoneLink
     Write-JsonAtomic -Path $script:StateFile -Depth 4 `
-        -Object ([pscustomobject]@{ includeWechat = [bool]$keepWx; clearedAt = (Get-Date).ToString('o') })
+        -Object ([pscustomobject]@{ includeWechat = [bool]$keepWx; includePhoneLink = [bool]$keepPl; clearedAt = (Get-Date).ToString('o') })
 }
 
 # ---------------------------------------------------------------- 总开关 / 回滚
@@ -1824,36 +1924,51 @@ function Show-Status {
         $pzTip6 = if ($r3Paused) { '（已按 exit node 关闭暂停摘除，属预期）' } else { '' }
         Write-Host ("  IPv6           : {0}/{1} 条已指向 {2}{3}" -f $ok6, $cn6.Count, $v6.Alias, $pzTip6)
     }
-    # 微信系补充网段单独一行：默认不启用。混进上面的 CN 数字里，用户就分不清
-    # 「4288 条客观段」和「22 条某 App 的快照」各自占多少。
+    # 补充网段各占一行、单独计数：默认不启用。混进上面的 CN 数字里，用户就分不清
+    # 「4288 条客观段」和「X 条某 App 的快照」各自占多少。
+    # 微信系与 Phone Link 共用同一段渲染逻辑（一次整表快照 + 同一套措辞/配色），
+    # 免得两个来源各写一套，慢慢漂成两种口径。
     $incWx = Test-IncludeWechat
+    $incPl = Test-IncludePhoneLink
     $wx4 = @(Get-WechatExtra IPv4)
     $wx6 = @(Get-WechatExtra IPv6)
-    if ($incWx) {
-        $okWx4 = 0; $okWx6 = 0
-        if ($v4 -and $wx4.Count -gt 0) {
-            $tw4 = Get-RouteTable IPv4
-            $okWx4 = @($wx4 | Where-Object {
-                $tw4[$_] -and [int]$tw4[$_].IfIndex -eq $v4.IfIndex -and
-                (Format-NextHop $tw4[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
+    $pl4 = @(Get-PhoneLinkExtra IPv4)
+    $pl6 = @(Get-PhoneLinkExtra IPv6)
+    $tbl4 = if ($v4) { Get-RouteTable IPv4 } else { @{} }
+    $tbl6 = if ($v6) { Get-RouteTable IPv6 } else { @{} }
+    $showExtra = {
+        param([string]$Label, [bool]$On, [array]$Ex4, [array]$Ex6, [string]$Flag)
+        # 用 Format-Cell 按显示宽度补到 15 列，与上面「总开关 / 上次写入」几行的冒号对齐；
+        # 「Phone Link 补充网段」比 15 列宽，它那一行会多出 4 列（宁可歪一点也不截断标签）。
+        $lbl = Format-Cell $Label 15
+        if (-not $On) {
+            Write-Host ("  {0}: 未启用（清单就绪：v4 {1} / v6 {2} 条；setup {3} 才并入）" -f `
+                $lbl, $Ex4.Count, $Ex6.Count, $Flag) -ForegroundColor DarkGray
+            return
         }
-        if ($v6 -and $wx6.Count -gt 0) {
-            $tw6 = Get-RouteTable IPv6
-            $okWx6 = @($wx6 | Where-Object {
-                $tw6[$_] -and [int]$tw6[$_].IfIndex -eq $v6.IfIndex -and
-                (Format-NextHop $tw6[$_].NextHop) -eq (Format-NextHop $v6.NextHop) }).Count
+        $ok4 = 0; $ok6 = 0
+        if ($v4 -and $Ex4.Count -gt 0) {
+            $ok4 = @($Ex4 | Where-Object {
+                $tbl4[$_] -and [int]$tbl4[$_].IfIndex -eq $v4.IfIndex -and
+                (Format-NextHop $tbl4[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
         }
-        $wxAllOk = (($okWx4 + $okWx6) -eq ($wx4.Count + $wx6.Count))
+        if ($v6 -and $Ex6.Count -gt 0) {
+            $ok6 = @($Ex6 | Where-Object {
+                $tbl6[$_] -and [int]$tbl6[$_].IfIndex -eq $v6.IfIndex -and
+                (Format-NextHop $tbl6[$_].NextHop) -eq (Format-NextHop $v6.NextHop) }).Count
+        }
         if ($r3Paused) {
             # 暂停态下这里必然 0/N —— 原来的「已启用（0/22 已生效）」读起来像自相矛盾的坏消息
-            Write-Host ("  微信补充网段   : 已随暂停摘除（v4 0/{0}、v6 0/{1}），重开 exit node 后自动写回" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
+            Write-Host ("  {0}: 已随暂停摘除（v4 0/{1}、v6 0/{2}），重开 exit node 后自动写回" -f `
+                $lbl, $Ex4.Count, $Ex6.Count) -ForegroundColor DarkGray
         } else {
-            Write-Host ("  微信补充网段   : 已启用（v4 {0}/{1}、v6 {2}/{3} 条已生效）" -f $okWx4, $wx4.Count, $okWx6, $wx6.Count) `
-                -ForegroundColor $(if ($wxAllOk) { 'Green' } else { 'Yellow' })
+            $allOk = (($ok4 + $ok6) -eq ($Ex4.Count + $Ex6.Count))
+            Write-Host ("  {0}: 已启用（v4 {1}/{2}、v6 {3}/{4} 条已生效）" -f `
+                $lbl, $ok4, $Ex4.Count, $ok6, $Ex6.Count) -ForegroundColor $(if ($allOk) { 'Green' } else { 'Yellow' })
         }
-    } else {
-        Write-Host ("  微信补充网段   : 未启用（清单就绪：v4 {0} / v6 {1} 条；setup -IncludeWechat 才并入）" -f $wx4.Count, $wx6.Count) -ForegroundColor DarkGray
     }
+    & $showExtra '微信补充网段' $incWx $wx4 $wx6 '-IncludeWechat'
+    & $showExtra 'Phone Link 补充网段' $incPl $pl4 $pl6 '-IncludePhoneLink'
     if (Test-Path -LiteralPath $script:StateFile) {
         $s = Get-Content -LiteralPath $script:StateFile -Raw | ConvertFrom-Json
         # off/remove 之后 state 里只剩开关记录（没有 appliedAt），这时不该打一行空的「上次写入」
@@ -1919,17 +2034,27 @@ function Select-CoverageTarget {
 
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($p in (& $pick $main4 $q4)) {
-        $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false })
+        $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false; Source = 'CN' })
     }
     foreach ($p in (& $pick $main6 $q6)) {
-        $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false })
+        $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $false; Source = 'CN' })
     }
+    # 补充段按来源分开标注：核对结果要能说清「被抢走的那条是谁的」，
+    # 两个来源混成一个 Extra 标记时，反例只写「补充段」，读者还得自己去比对。
     if (Test-IncludeWechat) {
         foreach ($p in @(Get-WechatExtra IPv4)) {
-            $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true })
+            $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true; Source = '微信' })
         }
         foreach ($p in @(Get-WechatExtra IPv6)) {
-            $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true })
+            $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true; Source = '微信' })
+        }
+    }
+    if (Test-IncludePhoneLink) {
+        foreach ($p in @(Get-PhoneLinkExtra IPv4)) {
+            $out.Add([pscustomobject]@{ Family = 'IPv4'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true; Source = 'Phone Link' })
+        }
+        foreach ($p in @(Get-PhoneLinkExtra IPv6)) {
+            $out.Add([pscustomobject]@{ Family = 'IPv6'; Prefix = $p; Dest = (Get-SampleAddress $p); Extra = $true; Source = 'Phone Link' })
         }
     }
     # 直接输出数组（不要用 ,$arr 包成一层）：调用方一律 @(...) 接，包一层会让 Where-Object 过滤不到元素
@@ -2043,26 +2168,31 @@ function Invoke-Verify {
     }
 
 
-    # ---- 4. 微信专项断言（仅在启用 -IncludeWechat 时执行）----
-    # 默认关闭：工具默认只管国家级 CN 段，微信补充清单是可选扩展。
+    # ---- 4. 补充网段专项断言（微信 / Phone Link，各自按开关执行）----
+    # 默认关闭：工具默认只管国家级 CN 段，两份补充清单都是可选扩展。
     # 未启用时既不报红字也不下结论 —— 否则「有对端走 Tailscale」会让人以为工具坏了，
     # 实际是这一块根本没启用，报出来的红字纯属噪音。
-    # 判据分两层，主判据是「微信进程真实建立的连接」，不是 DNS 解析结果：
+    # 判据分两层，主判据是「进程真实建立的连接」，不是 DNS 解析结果：
     # 微信自带 HTTPDNS / 会缓存 IP，系统 DNS 给出什么，并不等于它实际连什么。
     # 这一节要是拿 DNS 答案下结论，就可能「断言全绿但消息照样绕国外」。
     Write-Host ''
     $incWxV = Test-IncludeWechat
-    if (-not $incWxV) {
-        Write-Host '== 4. 微信专项断言 ==' -ForegroundColor DarkGray
-        Write-Host '  未启用（默认）。工具默认只做国家级 CN 段分流；' -ForegroundColor DarkGray
-        Write-Host '  微信/公众号补充网段是可选扩展：setup -IncludeWechat 才并入，说明见 README「五、可选扩展：微信系直连」。' -ForegroundColor DarkGray
+    $incPlV = Test-IncludePhoneLink
+    Write-Host '== 4. 补充网段专项断言（微信 / Phone Link，按开关执行）==' `
+        -ForegroundColor $(if ($incWxV -or $incPlV) { 'Cyan' } else { 'DarkGray' })
+    if (-not $incWxV -and -not $incPlV) {
+        Write-Host '  未启用（两者默认关闭）。工具默认只做国家级 CN 段分流；' -ForegroundColor DarkGray
+        Write-Host '  微信系与 Phone Link 补充网段都是可选扩展：setup -IncludeWechat / setup -IncludePhoneLink 才并入。' -ForegroundColor DarkGray
+        Write-Host '  说明见 README「可选扩展：补充网段（微信系 / Phone Link）」。' -ForegroundColor DarkGray
+    } elseif (-not $incWxV) {
+        Write-Host ("  微信专项   未启用（清单就绪：v4 {0} / v6 {1} 条；setup -IncludeWechat 才并入）" -f `
+            @(Get-WechatExtra IPv4).Count, @(Get-WechatExtra IPv6).Count) -ForegroundColor DarkGray
     } else {
-    Write-Host '== 4. 微信专项断言（实际连接为准，DNS 覆盖为辅）==' -ForegroundColor Cyan
 
     $ex4 = @(Get-WechatExtra IPv4)
     $ex6 = @(Get-WechatExtra IPv6)
     $exEmpty = ($ex4.Count -eq 0 -and $ex6.Count -eq 0)
-    Write-Host ("  补充清单   IPv4 {0} 条 / IPv6 {1} 条" -f $ex4.Count, $ex6.Count) -ForegroundColor $(if ($exEmpty) { 'Yellow' } else { 'DarkGray' })
+    Write-Host ("  微信清单   IPv4 {0} 条 / IPv6 {1} 条" -f $ex4.Count, $ex6.Count) -ForegroundColor $(if ($exEmpty) { 'Yellow' } else { 'DarkGray' })
     if ($exEmpty) {
         Write-Host '             空清单 = 微信系没有任何网段被单独拉直。跑 tools\update-wechat-extra.ps1 生成，再 apply 写入。' -ForegroundColor Yellow
     }
@@ -2146,6 +2276,82 @@ function Invoke-Verify {
 
     }
 
+    # 4.3 Phone Link 实际连接（同上：只在启用 -IncludePhoneLink 时跑，未启用只打灰字）
+    # 为什么要单独看它：Phone Link 的 CrossDeviceService 并不连手机所在局域网，
+    # 它连的是微软云端（Azure 的 20.x / 13.x 段）。exit node 开着时这些连接会整条走隧道，
+    # 于是即使手机与电脑在同一 Wi-Fi 下，手机连接仍显示 Disconnected。
+    if ($incPlV) {
+        $plv4 = @(Get-PhoneLinkExtra IPv4)
+        $plv6 = @(Get-PhoneLinkExtra IPv6)
+        $plvEmpty = ($plv4.Count -eq 0 -and $plv6.Count -eq 0)
+        Write-Host ("  Phone Link 清单 IPv4 {0} 条 / IPv6 {1} 条" -f $plv4.Count, $plv6.Count) `
+            -ForegroundColor $(if ($plvEmpty) { 'Yellow' } else { 'DarkGray' })
+        if ($plvEmpty) {
+            Write-Host '             空清单 = 没有任何微软云端网段被单独拉直。跑 tools\update-phonelink-extra.ps1 生成，再 apply 写入。' -ForegroundColor Yellow
+        }
+        $plProc = @(Get-Process -Name 'PhoneExperienceHost', 'CrossDeviceService', 'YourPhoneAppProxyHost' -ErrorAction SilentlyContinue)
+        if ($plProc.Count -eq 0) {
+            Write-Host '  实际连接   Phone Link 未运行，跳过（打开「手机连接」并连上手机后再跑 verify 才有意义）' -ForegroundColor DarkGray
+        } else {
+            $plPid = @{}
+            foreach ($p in $plProc) { $plPid[[int]$p.Id] = $p.ProcessName }
+            # 与微信那段同口径：IPv4 / IPv6 一起看，排除回环与未分配地址
+            $plConn = @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
+                Where-Object { $plPid.ContainsKey([int]$_.OwningProcess) -and $_.RemoteAddress -notmatch '^(127\.|::1$|0\.0\.0\.0|::$)' })
+            $plUniq = @{}
+            foreach ($c in $plConn) {
+                # 记下本端地址：路由已经改对、但连接是改之前建立的，Socket 仍绑在隧道地址上。
+                # 只看路由会把它判成「已走物理」，恰恰把「现在为什么还 Disconnected」藏起来。
+                $plUniq[$c.RemoteAddress] = [pscustomobject]@{ Pid = [int]$c.OwningProcess; Local = $c.LocalAddress }
+            }
+            if ($plUniq.Count -eq 0) {
+                Write-Host ("  实际连接   Phone Link 在跑（{0} 个进程）但当前没有已建立的连接，无法判定" -f $plProc.Count) -ForegroundColor Yellow
+            } else {
+                $plOnPhy = 0
+                $plOffPhy = @()
+                $plStale = @()
+                foreach ($addr in ($plUniq.Keys | Sort-Object)) {
+                    $u = $plUniq[$addr]
+                    $ifIdx = -1
+                    if ($api) {
+                        $br = $api::BestRouteFor($addr)
+                        if ($br) { $ifIdx = [int]($br.Split('|')[0]) }
+                    } else {
+                        $r = Find-NetRoute -RemoteIPAddress $addr -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($r) { $ifIdx = [int]$r.InterfaceIndex }
+                    }
+                    $alias = if ($names[$ifIdx]) { $names[$ifIdx] } else { 'if {0}' -f $ifIdx }
+                    $localTs = $u.Local -match '^100\.(6[4-9]|7\d|8\d|9\d|1[01]\d|12[0-7])\.'
+                    if ($alias -match 'Tailscale') {
+                        # 路由本身还指向隧道：重连也不会换路，属于清单/路由没覆盖到
+                        $plOffPhy += ('{0} -> {1}（路由 {2}）' -f $plPid[$u.Pid], $addr, $alias)
+                    } elseif ($localTs) {
+                        # 路由已改对，但这条连接的本端还是 100.64 的隧道地址：等它重连
+                        $plStale += ('{0} -> {1}（本端 {2}）' -f $plPid[$u.Pid], $addr, $u.Local)
+                    } else { $plOnPhy++ }
+                }
+                Write-Host ("  实际连接   {0} 个进程 / {1} 条连接（去重 {2} 个对端）：走物理 {3}，仍经隧道 {4}，分流前建立的旧连接 {5}" -f `
+                    $plProc.Count, $plConn.Count, $plUniq.Count, $plOnPhy, $plOffPhy.Count, $plStale.Count) `
+                    -ForegroundColor $(if ($plOffPhy.Count -gt 0) { 'Red' } elseif ($plStale.Count -gt 0 -or $plOnPhy -eq 0) { 'Yellow' } else { 'Green' })
+                if ($plOffPhy.Count -gt 0) {
+                    foreach ($f in $plOffPhy) { Write-Host ("    {0}" -f $f) -ForegroundColor Red }
+                    Write-Host '    ↑ 这些对端的路由仍指向 Tailscale。Phone Link 连的是微软云端，补充清单里没有就重跑 tools\update-phonelink-extra.ps1 再 apply。' -ForegroundColor Yellow
+                    Write-Host '      清单只覆盖实际连过的 /24，微软换段后会漏；新段属微软 / Azure 公共段，先确认再补，不要并进主 CN 清单。' -ForegroundColor Yellow
+                }
+                if ($plStale.Count -gt 0) {
+                    foreach ($f in $plStale) { Write-Host ("    {0}" -f $f) -ForegroundColor DarkYellow }
+                    Write-Host '    ↳ 路由已改对，但这些连接是在分流生效前建立的，本端还绑在隧道地址上；重连（或重启手机连接）后才走物理网卡。' -ForegroundColor DarkYellow
+                }
+            }
+        }
+        if ($r3Paused) {
+            Write-Host '  ↳ 已按「exit node 关闭自动摘路由」暂停：以上「走物理」为预期结果，不代表补充清单未生效。' -ForegroundColor DarkGray
+        }
+    } elseif ($incWxV) {
+        Write-Host ("  Phone Link   未启用（清单就绪：v4 {0} / v6 {1} 条；setup -IncludePhoneLink 才并入）" -f `
+            @(Get-PhoneLinkExtra IPv4).Count, @(Get-PhoneLinkExtra IPv6).Count) -ForegroundColor DarkGray
+    }
+
     # ---- 5. 覆盖对账（我们写的每一条，内核最终是否真的选它）----
     # 前面几节看的是「表里有没有这条」，这一节问的是「内核给这个目的地选的是不是这条」。
     # 两者会不一致：更具体的 TUN/VPN 规则、Hyper-V 默认交换机、用户自己加的 /32 都会把我们的条目盖掉，
@@ -2154,6 +2360,9 @@ function Invoke-Verify {
     Write-Host '== 5. 覆盖对账（内核最终会选哪条路由）==' -ForegroundColor Cyan
     $covTotal = 0
     $covBad = 0
+    # 补充段（微信 / Phone Link）单独计数，不并进主 CN 覆盖率
+    $covTotalEx = 0
+    $covBadEx = 0
     $covRows = New-Object System.Collections.Generic.List[object]
     $v6 = Get-Uplink IPv6
     if ($r3Paused) {
@@ -2170,25 +2379,33 @@ function Invoke-Verify {
         $n4 = @($targets2 | Where-Object { -not $_.Extra -and $_.Family -eq 'IPv4' }).Count
         $n6 = @($targets2 | Where-Object { -not $_.Extra -and $_.Family -eq 'IPv6' }).Count
         $nEx = @($targets2 | Where-Object { $_.Extra }).Count
+        $exTxt = ''
+        if ($nEx -gt 0) {
+            # 补充段按来源分列：两个来源条数差一个量级，混成「补充段 N 条」时读者看不出哪份清单占了多少
+            $exTxt = '；补充段 {0} 条全量（{1}）' -f $nEx, (
+                (@($targets2 | Where-Object { $_.Extra } | Group-Object Source |
+                    ForEach-Object { '{0} {1}' -f $_.Name, $_.Count })) -join ' / ')
+        }
         $scopeTxt = if ($Full) { '全量' } else { '抽样 {0} 条' -f ($n4 + $n6) }
-        Write-Host ("  {0}（v4 {1} / v6 {2}{3}）" -f $scopeTxt, $n4, $n6,
-            $(if ($nEx -gt 0) { "；补充段 $nEx 条全量" } else { '' })) -ForegroundColor DarkGray
+        Write-Host ("  {0}（v4 {1} / v6 {2}{3}）" -f $scopeTxt, $n4, $n6, $exTxt) -ForegroundColor DarkGray
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         foreach ($t in $targets2) {
             $up = if ($t.Family -eq 'IPv4') { $v4 } else { $v6 }
             # 该族没有上行（例如没有 IPv6 网关）时不计入分母：没有可比对的参照
             if (-not $up) { continue }
-            $covTotal++
+            # 主 CN 段与补充段分开计数：补充段只有几十条，混进主段分母会把主段覆盖率算偏，
+            # 也让人分不清「国家级清单漏了」和「某 App 的快照过期了」。
+            if ($t.Extra) { $covTotalEx++ } else { $covTotal++ }
             $d = $api::BestRouteDetail($t.Dest)
             # 内核给不出结果（黑洞/未分配地址）按「问不到」处理，不算冲突 —— 这类地址本来就没有真实流量
             if (-not $d) { continue }
             $f = $d.Split('|')
             $hitIf = [int]$f[0]; $hitHop = $f[1]; $hitPfx = $f[2]
             if ($hitIf -eq [int]$up.IfIndex -and (Format-NextHop $hitHop) -eq (Format-NextHop $up.NextHop)) { continue }
-            $covBad++
+            if ($t.Extra) { $covBadEx++ } else { $covBad++ }
             if ($covRows.Count -lt 20) {
                 $covRows.Add([pscustomobject]@{
-                    Prefix = $t.Prefix; Dest = $t.Dest; Extra = $t.Extra
+                    Prefix = $t.Prefix; Dest = $t.Dest; Extra = $t.Extra; Source = $t.Source
                     HitPfx = $hitPfx; HitIf = $hitIf; HitHop = $hitHop
                 })
             }
@@ -2197,17 +2414,22 @@ function Invoke-Verify {
         Write-Host ("  结果：核对 {0} 条，命中物理网卡 {1}，被别的规则抢走 {2}（{3:N0} ms）" -f `
             $covTotal, ($covTotal - $covBad), $covBad, $sw.Elapsed.TotalMilliseconds) `
             -ForegroundColor $(if ($covBad -eq 0) { 'Green' } else { 'Yellow' })
+        if ($covTotalEx -gt 0) {
+            Write-Host ("        补充段 {0} 条，命中物理网卡 {1}，被抢走 {2}（不计入上面的主段覆盖率）" -f `
+                $covTotalEx, ($covTotalEx - $covBadEx), $covBadEx) `
+                -ForegroundColor $(if ($covBadEx -eq 0) { 'Green' } else { 'Yellow' })
+        }
         foreach ($r in $covRows) {
             $alias = if ($names[$r.HitIf]) { $names[$r.HitIf] } else { 'if {0}' -f $r.HitIf }
             $hopTxt = if ($r.HitHop -eq '0.0.0.0' -or $r.HitHop -eq '::') { '直连' } else { $r.HitHop }
-            $tag = if ($r.Extra) { '  （补充段）' } else { '' }
+            $tag = if ($r.Extra) { '  （{0}补充段）' -f $r.Source } else { '' }
             Write-Host ('  ✗ ' + (Format-Cell $r.Prefix 26) + ' 实际命中 ' + $r.HitPfx +
                 ' → ' + $alias + ' (if ' + $r.HitIf + ') gw ' + $hopTxt + $tag) -ForegroundColor Yellow
         }
-        if ($covBad -gt $covRows.Count) {
-            Write-Host ("  … 另有 {0} 条同类情况未逐条列出（-Full 也不逐条，只计数）" -f ($covBad - $covRows.Count)) -ForegroundColor DarkGray
+        if (($covBad + $covBadEx) -gt $covRows.Count) {
+            Write-Host ("  … 另有 {0} 条同类情况未逐条列出（-Full 也不逐条，只计数）" -f (($covBad + $covBadEx) - $covRows.Count)) -ForegroundColor DarkGray
         }
-        if ($covBad -gt 0) {
+        if (($covBad + $covBadEx) -gt 0) {
             Write-Host '  ↳ 这些段实际走别的接口。TUN/VPN（Clash、WireGuard、Hyper-V 默认交换机）抢同前缀属正常；' -ForegroundColor DarkYellow
             Write-Host '    若不该被抢，查那条更具体前缀的接口与网关，它比我们的条目更长所以优先。' -ForegroundColor DarkYellow
         }
@@ -2234,14 +2456,28 @@ function Invoke-Verify {
             if ($r3Paused) { Write-Host '          （已随暂停摘除，属预期）' -ForegroundColor DarkGray }
         }
     }
+    if ($incPlV) {
+        $pl4c = @(Get-PhoneLinkExtra IPv4)
+        if ($pl4c.Count -gt 0) {
+            $okPl = @($pl4c | Where-Object {
+                $table[$_] -and [int]$table[$_].ifIndex -eq $v4.IfIndex -and
+                (Format-NextHop $table[$_].NextHop) -eq (Format-NextHop $v4.NextHop) }).Count
+            Write-Host ("  路由    Phone Link 补充 {0}/{1} 条指向 {2}（可选扩展，已启用）" -f $okPl, $pl4c.Count, $v4.Alias)
+            if ($r3Paused) { Write-Host '          （已随暂停摘除，属预期）' -ForegroundColor DarkGray }
+        }
+    }
 
-    # 覆盖对账单独一行：条目数字绿了、流量却没走对，最常见的原因就在这一行里
-    if ($covTotal -gt 0) {
+    # 覆盖对账单独一行：条目数字绿了、流量却没走对，最常见的原因就在这一行里。
+    # 补充段的核对结果附在后面，不并进主 CN 段的比分母。
+    if ($covTotal -gt 0 -or $covTotalEx -gt 0) {
         $covTxt = if ($covBad -eq 0) { "核对 {0} 条，全部命中物理网卡" -f $covTotal }
                   else { "核对 {0} 条，{1} 条被别的规则抢走" -f $covTotal, $covBad }
-        $covTip = if ($covBad -gt 0 -and -not $Strict) { '（要让它非 0 退出用 -Strict）' } else { '' }
-        Write-Host ("  覆盖    {0}{1}" -f $covTxt, $covTip) `
-            -ForegroundColor $(if ($covBad -eq 0) { 'Green' } else { 'Yellow' })
+        $exCov = if ($covTotalEx -gt 0) {
+            '；补充段 {0} 条，{1} 条被抢' -f $covTotalEx, $covBadEx
+        } else { '' }
+        $covTip = if ((($covBad + $covBadEx) -gt 0) -and -not $Strict) { '（要让它非 0 退出用 -Strict）' } else { '' }
+        Write-Host ("  覆盖    {0}{1}{2}" -f $covTxt, $exCov, $covTip) `
+            -ForegroundColor $(if (($covBad + $covBadEx) -eq 0) { 'Green' } else { 'Yellow' })
     }
 
     if ($dom) {
@@ -2344,10 +2580,11 @@ function Invoke-Verify {
     } elseif ($NoProbe) {
         Write-Host '  下一步  verify（去掉 -NoProbe）看两个方向的真实公网 IP' -ForegroundColor DarkGray
     }
-    # -Strict 只在明确要求时改变退出码：默认让 verify 保持「看一眼」的定位
-    if ($Strict -and $covBad -gt 0) {
+    # -Strict 只在明确要求时改变退出码：默认让 verify 保持「看一眼」的定位。
+    # 计数含补充段 —— 补充段被抢走同样意味着那条流量没按预期走，不该因为它不在主清单里就漏判。
+    if ($Strict -and (($covBad + $covBadEx) -gt 0)) {
         $script:ExitCode = 1
-        Write-Host ("  -Strict：覆盖异常 {0} 条，退出码 1" -f $covBad) -ForegroundColor Yellow
+        Write-Host ("  -Strict：覆盖异常 {0} 条（主段 {1} / 补充段 {2}），退出码 1" -f ($covBad + $covBadEx), $covBad, $covBadEx) -ForegroundColor Yellow
     }
     Write-Host ''
 }
@@ -2419,10 +2656,10 @@ function Invoke-TaskInstall {
     }
     if ($uplinkName) { $extra += (' -UplinkAlias "{0}"' -f $uplinkName) }
     if ($LegacyNetsh) { $extra += ' -LegacyNetsh' }
-    # 刻意不把 -IncludeWechat 固化进任务参数。它和 state.json 会成为两个真相源：
+    # 刻意不把 -IncludeWechat / -IncludePhoneLink 固化进任务参数。它们和 state.json 会成为两个真相源：
     # 任务里写着 -IncludeWechat 的话，用户之后跑 apply -IncludeWechat:$false 也没用 ——
     # watch 每轮按参数走，重启后又被拉回开启。所以统一让 watch 读 state.json，
-    # 现在的 apply 会把开关落盘，切完下一个巡检周期自动生效，不用重装任务。
+    # 现在的 apply 会把两个开关都落盘，切完下一个巡检周期自动生效，不用重装任务。
     $action = New-ScheduledTaskAction -Execute $hostExe -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action watch -IntervalSeconds {1} -AutoUnlock{2}' -f $PSCommandPath, $IntervalSeconds, $extra)
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -2959,13 +3196,17 @@ function Show-Help {
     Write-Host '    -Strict                 verify 发现覆盖冲突就返回非 0（默认只报告，不动既有脚本习惯）' -ForegroundColor $w
     Write-Host '    -IntervalSeconds 30     watch 轮询间隔（秒）' -ForegroundColor $w
     Write-Host '    -AutoUnlock             watch 发现被拦就自动解锁（task-install 自动带上）' -ForegroundColor $w
-    Write-Host '    -UplinkAlias "Wi-Fi 2"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定；' -ForegroundColor $w
+    Write-Host '    -UplinkAlias "以太网"  覆盖自动探测的上行网卡（一般不用填，task-install 会自动锁定；' -ForegroundColor $w
     Write-Host '                            锁定的网卡不可用时自动回退探测，日志会提示一次）' -ForegroundColor DarkGray
     Write-Host '    -DnsServers 223.5.5.5   换国内解析器（逗号分隔）' -ForegroundColor $w
     Write-Host '    -LegacyNetsh            路由读写退回 netsh（慢 10~30 倍，仅排查用）' -ForegroundColor $w
     Write-Host '    -IncludeWechat          并入微信/公众号补充网段（默认关闭；取舍记进 state.json）' -ForegroundColor $w
     Write-Host '                            -IncludeWechat:$false 显式关闭，并把已写入的补充路由摘掉' -ForegroundColor DarkGray
     Write-Host '                            清单是快照（微信会换 IP）：tools\update-wechat-extra.ps1 重新采样后再 apply' -ForegroundColor DarkGray
+    Write-Host '    -IncludePhoneLink       并入 Phone Link（手机连接）的微软云端补充网段（默认关闭；取舍记进 state.json）' -ForegroundColor $w
+    Write-Host '                            -IncludePhoneLink:$false 显式关闭，并把已写入的补充路由摘掉' -ForegroundColor DarkGray
+    Write-Host '                            清单是快照（微软会换段）：tools\update-phonelink-extra.ps1 重新采样后再 apply' -ForegroundColor DarkGray
+    Write-Host '                            两个开关互不干扰：关掉一个只摘自己那批段，不动另一个' -ForegroundColor DarkGray
     Write-Host '    -RestoreTailscale       off / panic 时顺带重启 Tailscale' -ForegroundColor $w
     Write-Host ''
 

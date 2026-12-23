@@ -95,7 +95,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 ```
 == 1. 路由命中 ==
-  223.5.5.5         国内    Wi-Fi 2 (if 17)         192.0.2.1            ← 绿灯
+  223.5.5.5         国内    以太网 (if 17)         192.0.2.1            ← 绿灯
   1.1.1.1           海外    Tailscale (if 47)       100.100.100.100     ← 绿灯
 
 == 2. 实测出口 ==
@@ -103,19 +103,20 @@ pwsh -File .\tailnetsplit.ps1 task-install
   海外       https://api.ipify.org     198.51.100.7    1040 ms         ← exit node 的公网 IP
 
 == 5. 覆盖对账（内核最终会选哪条路由）==
-  抽样 200 条（v4 140 / v6 60；补充段 25 条全量）
-  结果：核对 225 条，命中物理网卡 225，被别的规则抢走 0（82 ms）
+  抽样 200 条（v4 140 / v6 60；补充段 24 条全量（微信 22 / Phone Link 2））
+  结果：核对 200 条，命中物理网卡 200，被别的规则抢走 0（82 ms）
+        补充段 24 条，命中物理网卡 24，被抢走 0（不计入上面的主段覆盖率）
 
 == 6. 结论 ==
   判定    ✅ 国内走本地家宽、海外走 exit node，两条路径确实分开
-  覆盖    核对 225 条，全部命中物理网卡
+  覆盖    核对 200 条，全部命中物理网卡；补充段 24 条，0 条被抢
 ```
 
 第 2 段会真发两个 HTTP 请求，约 2～6 秒；只想快速看路由时用 `verify -NoProbe`。
 
 这两个探针一律走 IPv4（自己开 socket 绑 IPv4，再按原域名做 SNI 与证书校验），并发起请求的对端按「先只有 A 记录的、后双栈的」排序 —— 双栈机器上 `HttpClient` 会优先 AAAA，而回显服务多为双栈，那样返回的是 IPv6，判「exit node 有没有接管 IPv4 默认路由」就全错了。代价是：**IPv6 方向的出口不在这个体检范围内**（本工具也不碰 IPv6 默认路由）。每个端点的失败原因都会逐条列出，不只是最后一个。
 
-第 5 段「覆盖对账」问的和前几段不是一件事：前面看「表里有没有这条」，它问「内核给这个目的地选的到底是不是这条」。更具体的 TUN / VPN 规则会把我们的条目盖掉，而路由计数仍然是满的 —— 这就是「数字全绿、流量却没走对」的来源。默认抽样 200 条（族间按清单条数分配、族内按掩码长度排序后等距取，同一参数下可复现）；`-Full` 全量（6140 条约 1.7 秒）；`-Strict` 时发现冲突返回非 0，不带则只报告。
+第 5 段「覆盖对账」问的和前几段不是一件事：前面看「表里有没有这条」，它问「内核给这个目的地选的到底是不是这条」。更具体的 TUN / VPN 规则会把我们的条目盖掉，而路由计数仍然是满的 —— 这就是「数字全绿、流量却没走对」的来源。默认抽样 200 条（族间按清单条数分配、族内按掩码长度排序后等距取，同一参数下可复现）；`-Full` 全量（6140 条约 1.7 秒）；`-Strict` 时发现冲突返回非 0，不带则只报告。补充段（微信系 / Phone Link）不参与抽样而是全量核对，且**单独计数**：它们的条数比主清单小一个量级，混进主段分母会把主段覆盖率算偏，也让人分不清「国家级清单漏了」与「某 App 的快照过期了」。
 
 这一段的判据有个前提：**exit node 接管了默认路由**。所以 exit node 关着（或 `state` 记着 `pausedByExitNode`）时它会直接跳过并说明原因：那时内核本来就走物理网卡，路由不在本工具写入的表中，核对结果恒为「全部命中」，不具备判别力。
 
@@ -142,7 +143,8 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 - **DNS 默认不分域**：国内域名会解析到海外边缘（例如 baidu → `103.235.46.96`），站点仍经 exit node 访问，慢但能开。可选 `dns-domestic`，代价是 `223.5.5.5` 不可达时单次查询卡 16.6 秒且不回退。
 - **清单是快照**：`data/cn-v4.txt` / `cn-v6.txt` 是某个时间点的 CIDR 快照，国内新分配的网段不会自己进来，需要用 `tools/update-cn-list.ps1` 重新生成。
-- **微信系补充网段默认不启用**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成，属于可选扩展，`setup -IncludeWechat`（或 `apply -IncludeWechat`）才并入。它同样是快照，微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见下文「可选扩展：微信系直连」）。
+- **微信系补充网段默认不启用**：`data/wechat-extra-v4.txt` / `-v6.txt` 由 `tools/update-wechat-extra.ps1` 采样生成，属于可选扩展，`setup -IncludeWechat`（或 `apply -IncludeWechat`）才并入。它同样是快照，微信换 IP 后会漏，`verify` 里「走 Tailscale」重新冒出来就重跑生成器再 `apply`（见下文「可选扩展：补充网段（微信系 / Phone Link）」）。
+- **Phone Link（手机连接）补充网段默认不启用**：开着 exit node 时，Phone Link 的 `CrossDeviceService` 走的是微软云端（Azure 的 `20.x` / `13.x` 段），**不是手机所在的局域网** —— 所以手机与电脑在同一个 Wi-Fi 下，它照样可能显示 `Disconnected`（手机端 App Split Tunneling 排除 `Link to Windows` 也不管用，被绕的不是局域网流量）。要拉直：`setup -IncludePhoneLink`，清单来自 `tools/update-phonelink-extra.ps1`；这两段是微软 / Azure 公共网段，同段里可能还有别的微软服务，所以只做默认关闭的显式开关，永不并入 `cn-v4`。
 - **重启后需要自愈**：没打补丁的机器上，重启会让 killswitch 跟着 exit node 回来，所以 `task-install` 注册的 watch 默认带 `-AutoUnlock`。
 - **`task-install` 会锁定当前上行网卡**：多网卡机器上防止 SYSTEM 环境挑到没插线的那块。锁定的网卡一旦不可用（笔记本从酒店 Wi-Fi 换到公司有线、或手动关了 Wi-Fi），`watch` 会自动回退探测别的网卡并提示一次，换回来也会自动切回 —— 不必急着重装任务。
 - **换 Wi-Fi / 换酒店要跑一次 `apply`**：路由是「前缀 + 物理网关」绑死的，网关一变（甚至只是同一网卡换网段）旧路由就失效。`watch` 会自动收拾；`status` 出现「N 条存在但下一跳过期」就是这个信号。换了脚本文件之后要让它生效，**重跑一次 `task-install` 就行**（它会结束旧 `watch` 进程再由任务拉起新的；只改文件不重装的话，内存里那个进程还是旧代码，直到重启机器）。
@@ -170,7 +172,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
    更具体的路由确实能命中物理网卡，但包会在 ALE\_AUTH\_CONNECT 层被丢掉。
 
-   本机实测（exit node = `exit-node`，物理上行 = Wi-Fi 2 / 192.0.2.146 /gw 192.0.2.1）：
+   本机实测（exit node = `exit-node`，物理上行 = 以太网 / 192.0.2.146 /gw 192.0.2.1）：
 
 
 
@@ -213,7 +215,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
         │ 命中 data/cn-v4|v6.txt │                                                   │
         │ （4288 + 1827 条前缀）  │                                                   │
         ▼                        ▼                                                   │
-  Wi-Fi 2 / 192.0.2.1      Tailscale 网卡 / 100.100.100.100 ──► exit node ──► Internet ─┘
+  以太网 / 192.0.2.1      Tailscale 网卡 / 100.100.100.100 ──► exit node ──► Internet ─┘
   （国内直连，不绕路）      （海外流量，保持出口语义）
 ```
 
@@ -230,7 +232,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 | 命令                             | 需要管理员 | 作用                                                          |
 | ------------------------------ | ----- | ----------------------------------------------------------- |
 | `help`                         | 否     | 用法总览：最常用三条、按用途分组的全部命令、通用开关、三个必须知道的坑                     |
-| `status`                       | 否     | 出口节点 / 上行网卡 / killswitch / 已写路由数 / watch 心跳 / 暂停原因 / 清单时间 / 最近 3 条告警            |
+| `status`                       | 否     | 出口节点 / 上行网卡 / killswitch / 已写路由数 / watch 心跳 / 暂停原因 / 清单时间 / 最近 3 条告警；两份补充网段（微信系 / Phone Link）各占独立一行 |
 | `verify`                       | 否     | 五段式体检：内核会把每个目的地送到哪块网卡 → 两个方向实测出口公网 IP → 物理链路自检 → 一致性判定 → 覆盖对账（内核最终选的是不是我们写的那条）；结论行另附 IPv6 默认路由归属 |
 | `verify -NoProbe`              | 否     | 同上，但跳过发请求那一步，只看路由命中（快）                                      |
 | `log`                          | 否     | 看日志尾部，WARN/ERROR 上色（`-Lines 120` 控制行数）                      |
@@ -249,7 +251,7 @@ pwsh -File .\tailnetsplit.ps1 task-install
 
 > **`Get-ScheduledTask` 查不到 `TailnetSplit` ≠ 没装上。** 该任务以 SYSTEM 身份运行，任务计划程序给它的安全描述符只包含 SYSTEM 与 Administrators；普通权限下 `Get-ScheduledTask` 返回空、`schtasks /query` 直接 `Access is denied`。用 `schtasks /create /ru SYSTEM` 建的对照任务表现完全一样，属系统既有行为。确认装没装看 `status`（判据是 `C:\Windows\System32\Tasks\TailnetSplit` 是否落盘），或在管理员终端打开 `taskschd.msc`。
 
-通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在、或 exit node 关着，也硬写路由；这样写进去的路由不会被自动摘）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-IncludeWechat`（**可选**：把 `data/wechat-extra-*.txt` 的微信/公众号补充网段并入清单，默认不启用，见下文「可选扩展：微信系直连」）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）、`-SampleN 200` / `-Full` / `-Strict`（只作用于 `verify` 的覆盖对账：抽样条数 / 全量核对 / 有冲突时返回非 0）。
+通用开关：`-DryRun`（只打印计划）、`-Force`（明知 killswitch 还在、或 exit node 关着，也硬写路由；这样写进去的路由不会被自动摘）、`-AutoUnlock`（watch 期间发现被拦就自动解锁）、`-IncludeWechat`（**可选**：把 `data/wechat-extra-*.txt` 的微信/公众号补充网段并入清单，默认不启用）、`-IncludePhoneLink`（**可选**：把 `data/phonelink-extra-*.txt` 的 Phone Link 微软云端补充网段并入清单，默认不启用；两个开关互不干扰，关掉一个只摘自己那批）、`-UplinkAlias '以太网'`（覆盖自动探测的网卡；`task-install` 会自动锁定当前上行，一般不用填）、`-DnsServers 223.5.5.5,119.29.29.29`（换解析器）、`-LegacyNetsh`（路由读写退回 `netsh -f`，只在排查疑难或 API 加载失败时用，慢 10\~30 倍）、`-SampleN 200` / `-Full` / `-Strict`（只作用于 `verify` 的覆盖对账：抽样条数 / 全量核对 / 有冲突时返回非 0）。
 
 Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1** 写（`#Requires -Version 5.1`），不需要装 PowerShell 7。路由读写用的 C# 源码在 `lib\TsRouteApi.cs`，首次运行会编译一次（约 2.6 秒）并把 DLL 缓存在 `state\`，之后每次加载只要几十毫秒。
 
@@ -259,18 +261,36 @@ Runner 用 `pwsh` 或 `powershell` 都行，脚本按 **Windows PowerShell 5.1**
 
 ***
 
-## 可选扩展：微信系直连 —— 那是路由问题，不是 DNS 问题
+## 可选扩展：补充网段（微信系 / Phone Link）—— 那是路由问题，不是 DNS 问题
 
-> **默认关闭。** 这一节描述的补充网段（`data/wechat-extra-v4.txt` / `-v6.txt`）属于**可选扩展**：
-> 本工具的主体是「国家级 CN 段」分流，微信清单是针对某个 App 的解析快照，会过期、也带个人取舍，
-> 所以不再无条件塞进主清单。要启用：`setup -IncludeWechat`（`apply -IncludeWechat` 同样有效，
-> 区别只是前者还会顺带做前提检查）；关闭：`setup -IncludeWechat:$false`（`apply -IncludeWechat:$false` 等效）
-> （关闭时会把已写入的补充路由一并摘掉）。开关记在 `state.json` 的 `includeWechat` 里，
-> 之后 `setup` / `apply` / `watch` 不带开关就沿用上次的选择；`task-install` 刻意**不**把这个开关写进
+> **默认关闭。** 这里描述的两份补充网段（`data/wechat-extra-v4.txt` / `-v6.txt` 与 `data/phonelink-extra-v4.txt` / `-v6.txt`）
+> 都属于**可选扩展**：本工具的主体是「国家级 CN 段」分流，这两份是针对某个 App 的解析 / 连接快照，会过期、也带个人取舍，
+> 所以不再无条件塞进主清单。要启用：`setup -IncludeWechat` / `setup -IncludePhoneLink`（`apply -IncludeWechat` /
+> `apply -IncludePhoneLink` 同样有效，区别只是前者还会顺带做前提检查）；关闭：加 `:$false`（关闭时会把已写入的补充路由一并摘掉）。
+> 两个开关**各自独立**：关掉其中一个只摘自己那批段，不动另一个。
+> 开关分别记在 `state.json` 的 `includeWechat` / `includePhoneLink` 里，
+> 之后 `setup` / `apply` / `watch` 不带开关就沿用上次的选择；`task-install` 刻意**不**把开关写进
 > 任务参数（两处都记就成了两个真相源，任务里写着 `-IncludeWechat` 的话，之后 `apply -IncludeWechat:$false`
 > 也压不住 —— watch 每轮按参数走，重启后又拉回开启）。所以切完开关下一个巡检周期就生效，不必重装任务。
-> 未启用时 `verify` 的第 4 节只提示「未启用」，不报红字；`status` 里补充网段也是独立一行。
-> 数据文件、生成器 `tools/update-wechat-extra.ps1` 都保留，随时可重跑刷新。
+> 未启用时 `verify` 的专项断言小节只提示「未启用」，不报红字；`status` 里两份补充网段各占独立一行。
+> 数据文件与生成器 `tools/update-wechat-extra.ps1` / `tools/update-phonelink-extra.ps1` 都保留，随时可重跑刷新。
+
+### 微信系
+
+`data/wechat-extra-*.txt` 收的是微信 / 公众号域名实际解析到、但没被 `cn-v4` / `cn-v6` 覆盖的网段。判据是进程真实连接，
+不是 DNS 答案：微信自带 HTTPDNS、会缓存 IP。清单过期后 `verify` 会把「走 Tailscale」的对端点名出来，重跑生成器再 `apply`。
+
+### Phone Link（手机连接）
+
+Windows「手机连接」的 `CrossDeviceService` **不连手机所在的局域网**，它连的是微软云端（实测对端落在 `20.189.170.0/24`、
+`13.107.6.0/24`）。开着 exit node 时这些连接整条走 Tailscale 虚拟网卡，于是手机与电脑在同一个 Wi-Fi 下，Phone Link 仍显示
+`Disconnected`；手机端把 `Link to Windows` 排除出 Tailscale 隧道也无效 —— 被绕的不是局域网流量。
+
+所以这一项和微信系同构：`tools/update-phonelink-extra.ps1` 采样 `PhoneExperienceHost` / `CrossDeviceService` /
+`YourPhoneAppProxyHost` 的活跃 TCP 连接，把对端收成 `/24`（IPv6 取 `/32`），默认增量合并（`-Replace` 才全量重采），
+`setup -IncludePhoneLink` 才并入。这两段属微软 / Azure 公共网段，同段里可能还有别的微软服务，因此**永不并入主清单**；
+`verify` 在启用时按真实连接核对是否走物理网卡，未启用只打灰字提示。微软换段后会漏，症状同样是 `verify` 里点名「走 Tailscale」，
+重跑生成器、确认新段后再 `apply`。
 
 ***
 
@@ -283,12 +303,14 @@ tailnetsplit.ps1                 主脚本（status/apply/remove/watch/verify/un
 lib\TsRouteApi.cs                路由读写：IP Helper API v2 的 P/Invoke 封装（写/删/整表快照/查最优路由）
 tools\update-cn-list.ps1         刷新并压缩国内 CIDR（无第三方依赖，IPv4/IPv6 共用 BigInteger 实现）
 tools\update-wechat-extra.ps1    生成微信系补充网段（可选扩展，-IncludeWechat 才并入）
+tools\update-phonelink-extra.ps1 采样 Phone Link 的活跃连接生成补充网段（可选扩展，-IncludePhoneLink 才并入）
 tools\aggregate-analysis.ps1     清单合并可行性分析（只读；结论见 docs/measurements.md 4.3）
 data\cn-v4.txt                   4288 条（IPv4）
 data\cn-v6.txt                   1827 条（IPv6）
 data\cn-domains.txt              133 条国内域名后缀（仅在手动 dns-domestic 时使用）
 data\wechat-domains.txt          微信系域名清单（生成补充网段与 verify 断言共用同一份）
 data\wechat-extra-v4.txt         微信系补充网段，IPv4（另有 -v6，默认不并入）
+data\phonelink-extra-v4.txt      Phone Link 补充网段，IPv4（另有 -v6 空模板，默认不并入）
 data\meta.json                   清单来源 / 生成时间 / 条数
 patches\*.patch                  Tailscale 补丁（关 killswitch）
 state\                           运行状态、日志、编译产物（已在 .gitignore）

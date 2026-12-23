@@ -50,7 +50,7 @@ tailnetsplit.ps1 apply            # setup / apply / off 都与 cn-v4 一起写�
 ```
 tailscale 1.106.6 (1.106.6-1-t30c547a20-g232ccd588)
 exit node: 100.64.0.1 (exit-node)
-上行: Wi-Fi 2 / if 17 / 192.0.2.146 / gw 192.0.2.1 / metric 50
+上行: 以太网 / if 17 / 192.0.2.146 / gw 192.0.2.1 / metric 50
 路由: 0.0.0.0/0 -> 100.100.100.100 if 47 (Tailscale)
       ::/0      -> fd7a:115c:a1e0::53 if 47
 prefs: RouteAll=true, ExitNodeID=nExampleNode, CorpDNS=true, ExitNodeAllowLANAccess=true
@@ -100,7 +100,7 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 
 ```
 [INFO] === setup：DNS 分流 → 写路由（killswitch 会自动处理）===
-[INFO] 上行 Wi-Fi 2；国内域名后缀 133 条；国内 DNS 223.5.5.5
+[INFO] 上行 以太网；国内域名后缀 133 条；国内 DNS 223.5.5.5
 [INFO] NRPT 规则：新增 133 条，删除 0 条，当前应有 133 条。
 [INFO] 国内域名抽样：www.baidu.com -> 111.45.11.5, 183.240.99.224
 [INFO] DNS 分域已生效：国内域名走国内解析器，其余交给 Tailscale（经 exit node）。
@@ -255,7 +255,7 @@ K=0 就是 4288 条，说明上游清单本身就是零误伤的最简 CIDR 分�
 | `update-cn-list.ps1` 用了 `BigInteger.GetBitLength()`，**PS 5.1 没有这个方法** | 别人的机器只有系统自带 5.1                                  | 5.1 实测抛 `does not contain a method named 'GetBitLength'`。改成自实现 `Get-BitLength`，与 .NET 5+ 原生方法对拍 15 个边界值（含 2^127）全一致          |
 | `unlock` 成功路径的日志写成 `Write-Log "…{0}" -f $x`（括号没包住）                    | `unlock` 且自检通过                                   | **不是「报错」，是静默丢参数**：`Write-Log` 是普通函数，未识别参数进 `$args` 不报错，结果日志里 `{0}` 原样打印、`$Error` 也是空的                                        |
 | MagicDNS 自检用 `$env:COMPUTERNAME` 拼域名                                  | tailnet 节点名被改过（`tailscale set --hostname` 或后台改名） | 本机 `COMPUTERNAME` 恰好等于节点名，**这条在本机不触发**。别人改名后会解析失败并被误判成「MagicDNS 失效」，把 NRPT 规则撤掉。改用 `status --json` 的 `Self.DNSName`          |
-| 驱动把物理网卡标成 `Virtual=TRUE` 时找不到上行                                       | USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层                     | mock 掉物理集合（只给 ifIndex 999）后，旧逻辑空手而归，新逻辑退回关键字过滤选中 Wi-Fi 2 并打 WARN 说明原因                                                        |
+| 驱动把物理网卡标成 `Virtual=TRUE` 时找不到上行                                       | USB 网卡盒、4G/5G 模块、厂商 NDIS 中间层                     | mock 掉物理集合（只给 ifIndex 999）后，旧逻辑空手而归，新逻辑退回关键字过滤选中 以太网 并打 WARN 说明原因                                                        |
 | 风格：API 调用没显式 `[string[]]`                                             | —                                                | `@()` 保证是数组、PowerShell 会自动转，风险为零；统一加上只为一致性                                                                                   |
 
 另外给 `Write-Log` 加了 `[CmdletBinding()]`。这一条不是修 bug，是**把这个 bug 类堵死**：普通函数会把参数名拼错静默塞进 `$args`，加了之后 `Write-Log "x{0}" -f 'y'` 立刻报 `A parameter cannot be found that matches parameter name 'f'`。加完再跑 status /verify/apply /remove/dns-domestic /dns-restore 六条 DryRun，全部无参数错误，说明仓里没有第二处同类写法。

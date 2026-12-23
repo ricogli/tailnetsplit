@@ -1,5 +1,41 @@
 # CHANGELOG
 
+## v1.2.5 — 2026-12-23
+
+**新增 `-IncludePhoneLink`：把 Phone Link（手机连接）的微软云端网段做成与 `-IncludeWechat` 完全对称的默认关闭开关**
+
+起因是一次实测：开着 exit node 时 Phone Link 一直显示 `Disconnected`，即使手机与电脑在同一个 Wi-Fi、手机端 Tailscale 也把 `Link to Windows` / `Link to Windows Service` 排出了隧道。逐项排除了「Tailscale 禁了局域网」（`ExitNodeAllowLANAccess` 本来就是 `true`）、「Windows 网络位置是 `Public`」（改成 `Private` 后只有缩略图能拉到，状态仍是 `Disconnected`），最后抓 `CrossDeviceService` 的真实 TCP 连接才发现根因：**它根本不走局域网，它走 Tailscale 虚拟网卡去连微软云端**（实测对端落在 `20.189.170.0/24`、`13.107.6.0/24` 两个 Azure 公共段；绑定物理网卡直连这两个段是通的）。所以在手机端怎么排除局域网流量都不会有效果 —— 被绕的不是局域网流量。
+
+这两段属微软 / Azure 公共网段，同段里可能还跑着别的微软服务，而且清单是连接快照（微软换段就过期），因此**刻意不并入主 `cn-v4` / `cn-v6`，只做默认关闭的显式开关**，机制、优先级、持久化、记账全部沿用微信系那一套，没有第二套实现。
+
+- **开关与优先级**：`[switch]$IncludePhoneLink`（默认关）。用 `$PSBoundParameters.ContainsKey` 区分「没传 / 显式开 / 显式 `:$false`」，优先级为 **显式参数 > `state.json` 的 `includePhoneLink` > 默认关闭**，与 `Test-IncludeWechat` 同构（`Test-IncludePhoneLink`）。
+- **提权不丢开关**：`Assert-Admin` 透传 `-IncludePhoneLink` / `-IncludePhoneLink:$false`。
+- **`task-install` 仍刻意不固化开关**：参数与 `state.json` 只留一个真相源，切完开关下一个巡检周期生效，不必重装任务。
+- **`off` / `remove` 保留偏好**：`state.json` 只留 `{ includeWechat, includePhoneLink, clearedAt }`。
+- **数据文件**：`data/phonelink-extra-v4.txt`（初始两条实测段 + 公共段共享风险注释）、`data/phonelink-extra-v6.txt`（空模板 + 说明；目前抓到的连接全是 IPv4）。
+- **采样脚本** `tools/update-phonelink-extra.ps1`：扫 `PhoneExperienceHost` / `CrossDeviceService` / `YourPhoneAppProxyHost` 的 Established TCP 连接，排除内网（含 `100.64/10`、`10/8`、`172.16/12`、`192.168/16`、`127/8`、`169.254/16`、`::1`、`fe80::/10`、`fc00::/7`）与已被 `cn-v4` / `cn-v6` 覆盖的对端，IPv4 取 `/24`、IPv6 取 `/32`；**默认增量合并**（`-Replace` 才全量重采）；无进程时不动文件；输出 UTF-8 BOM + LF。
+- **路由写入与摘除**：`Get-CnPrefixes` 增加 `-IncludePhoneLink`；`state.json` 用 `phoneLinkExtra4` / `phoneLinkExtra6` **单独记账**（与 `extra4` / `extra6` 分开），所以关掉一个开关只摘自己那批。补充网段收窄改按来源循环（日志形如 `补充网段收窄（IPv4 / Phone Link）：摘掉 N 条…`），上行切换、R3（exit node 关闭自动摘除）、`off` / `remove` 都把两个来源的并集算进去。
+- **指纹**：`New-StateSignature` 末尾补 `includePhoneLink`；未启用时不计两个 phonelink 文件的 mtime。
+- **`status`**：新增一行 `Phone Link 补充网段` —— 未启用显示 `未启用（清单就绪：v4 N / v6 M 条；setup -IncludePhoneLink 才并入）`，启用显示 `已启用（v4 x/N、v6 y/M 条已生效）`，暂停态显示 `已随暂停摘除`。两个来源共用同一段渲染（`Format-Cell` 按显示宽度补到 15 列，其余行的冒号因此仍对齐）。
+- **`verify`**：第 4 节改名「补充网段专项断言（微信 / Phone Link，按开关执行）」，未启用只打灰字、不报红；新增 4.3 Phone Link 断言，除「路由是否命中物理网卡」外还看**连接本端地址** —— 路由已改对、但连接是改之前建立的（本端仍绑在 `100.64.x`），单独计为「分流前建立的旧连接」，不再把「现在为什么还 Disconnected」藏起来。第 5 节覆盖对账把补充段与主 CN 段分开计数（`补充段 N 条，命中 x，被抢 y`），`-Strict` 仍按总数判。
+- **`help` / README / docs** 同步；顺带修掉 `tailnetsplit.ps1` 里「README 五、可选扩展：微信系直连」的失效旧序号引用，与 `docs/internals.md` 顶部「第六、七、九、十三节」的同类问题；`help` 里 `-UplinkAlias` 的示例从本机网卡名换成 `"以太网"`（脱敏，与 README 一致）。
+- **版本号**：`$script:Version` 由 `1.2.3` 补齐到 `1.2.5`（v1.2.4 那轮只改文档，漏改版本号）。
+- **既有示例脱敏**：`CHANGELOG` / `README` / `docs` 里遗留的真实网卡名与 tailnet 域名统一换成占位（`以太网` / `exit-node`），共 12 处；日志样例沿用 RFC 5737 占位值。
+
+**实测（全程 exit node 保持开启，没有为了排查关掉它）**
+
+| 场景 | 结果 |
+| --- | --- |
+| 默认（未启用 `-IncludePhoneLink`） | `status` 显示「未启用（清单就绪：v4 2 / v6 0 条…）」；`verify -NoProbe` 第 4 节 Phone Link 只一行灰字，无红字；路由表无 `20.189.170.0/24` / `13.107.6.0/24` 条目 |
+| 非管理员 `setup -IncludePhoneLink`（走 UAC） | 提权进程写进 2 条 → IPv4 4312/4312、IPv6 1830/1830；`state.includePhoneLink=true`、`phoneLinkExtra4` 两条；`Find-NetRoute` 对 `20.189.170.20` / `13.107.6.158` 命中物理网卡 |
+| 同上，`verify -NoProbe` 4.3 | 首次：2 条连接里 1 条走物理、1 条为「分流前建立的旧连接（本端 100.64.x）」；60 秒后两条都已从物理网卡源地址重建 |
+| 与 `-IncludeWechat` 互不干扰 | 开着 Phone Link 时 `apply -IncludeWechat:$false` → IPv4 4290、IPv6 1827，只摘微信 22+3，Phone Link 两条仍在；反向只开 Phone Link（微信关）→ 4290，`extra4` 仍为 0 |
+| 非管理员 `setup -IncludePhoneLink:$false` | 摘掉 2 条 → IPv4 4288、IPv6 1827，`20.189.170.20`、`13.107.6.158` 回到 Tailscale 接口（if 33） |
+| 生成器 | 增量：2 条（采样 1、新增 0）；`-Replace`：1 条（只留本次采样段）；产物 UTF-8 BOM + LF |
+| 质量门 | `tailnetsplit.ps1` 与 `tools/update-phonelink-extra.ps1` 在 PS 5.1 / pwsh 7 解析 0 错误；`.ps1` 带 BOM、`.md` 无 BOM；Markdown 链接 0 断链 |
+
+**Phone Link 是否真的变回 `Connected`**：网络侧证据是两条连接都已从物理网卡地址重建到微软云端，即隧道不再承载它们；UI 徽标这一次没能截图取证 —— 手机连接窗口在当前无人值守的执行会话里起不来（`getApp` 20 秒超时，`isRunning` 仍是 `false`），没有去抢用户的可见桌面。
+
 ## v1.2.4 — 2026-12-23
 
 **文档结构治理：895 行的单 README 拆成 README + `docs/` 四份专题，章节去掉中文序号**
@@ -26,7 +62,7 @@ README 到 895 行时已经不像说明书了：DNS 分域推导、三轮实验�
 - **`verify` 结论段新增一行 `IPv6`**：Tailscale 赢 → 灰字「海外 IPv6 经 exit node」；exit node 关着而物理网卡赢 → 灰字「exit node 未启用，IPv6 直出属预期」；**exit node 开着却由物理链路赢** → 黄字告警「海外 IPv6 未经 exit node，从物理链路直出」，附成因与处置（本工具不写这条路由；需要 IPv6 也经 exit node，去 Tailscale 管理台确认 exit node 的 IPv6 路由可用）。
 - **只报告，不改判定与退出码**：`-Strict` 仍只作用于覆盖对账。这条判定与「出口探针只走 IPv4」的决定不冲突：它不联网、只读路由表。
 - **`help` 与 README 同步**：`help` 的 `verify` 一行补「IPv6 默认路由归属」；README 第九节第 7 条由「让用户自查 `Get-NetRoute`」改为「`verify` 会判，附复核命令」，命令一览表与 `verify` 输出样例补上这一行。
-- **实测**（本机 Win11，exit node 开启）：`::/0` 两条候选 Tailscale（if 33，路由度量 0）胜 Wi-Fi 2（if 15，路由度量 256），内核答案 `33|fd7a:115c:a1e0::53|::/0|0` 与之一致，输出「海外 IPv6 经 exit node」。
+- **实测**（本机 Win11，exit node 开启）：`::/0` 两条候选 Tailscale（if 33，路由度量 0）胜 以太网（if 15，路由度量 256），内核答案 `33|fd7a:115c:a1e0::53|::/0|0` 与之一致，输出「海外 IPv6 经 exit node」。
 - **分支测试**：桩数据跑 10 组、覆盖两条取数路径（`TsRoute` 整表快照 / `Get-NetRoute` 兜底）：物理赢、Tailscale 赢、第三块网卡赢、内核答案与度量排序相反（确认文字不撒谎，胜出者排最前）、只有一条 `::/0`、没有 `::/0`、别名缺失；另用 AST 取出源文件里的输出块，在 4 种 `exit node 开/关 × 归属` 组合下各渲染一遍。`pwsh 7.6` 与 Windows PowerShell 5.1 的 `verify` 输出一致。
 
 ## v1.2.2 — 2026-12-22
@@ -78,7 +114,7 @@ README 到 895 行时已经不像说明书了：DNS 分域推导、三轮实验�
 - **分节编号**：`verify` 原「结论」由第 5 节顺延为第 6 节，`help` / `README` 同步。
 - **`help` 补三项开关**：`-SampleN 200`、`-Full`、`-Strict`，并注明前三段之外新增的覆盖对账。
 
-实测（同一台机器，Wi-Fi 2 / exit node `dmit-io`）：
+实测（同一台机器，以太网 / exit node `exit-node`）：
 
 | 场景 | 结果 |
 |---|---|

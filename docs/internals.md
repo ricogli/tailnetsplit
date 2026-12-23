@@ -1,6 +1,6 @@
 # 实现细节与固有边界
 
-> 从 [README](../README.md) 第六、七、九、十三节移出。
+> 从 [README](../README.md) 的「实现说明 / 数据与清单 / 维护 / 已知限制」几节移出（README 已改为按标题组织，不再带中文序号）。
 
 ## 1. 与「关掉 exit node + gost + TUN 规则分流」的取舍
 
@@ -51,7 +51,7 @@
 
 1. **Tailscale 升级会覆盖补丁**：升级后 `verify` 会重新变红，重打补丁即可。
 
-2. **物理链路没有 IPv6 时**，国内 IPv6 目的地仍会走 exit node（此时建议直接关掉网卡 IPv6，或忽略）。开了 `-IncludeWechat` 也一样：`status` 会显示 `v6 0/3`，那是没有 IPv6 上行可写，不是开关没生效 —— 微信的 IPv6 长连接会继续经 exit node，IPv4 那部分照样直连。
+2. **物理链路没有 IPv6 时**，国内 IPv6 目的地仍会走 exit node（此时建议直接关掉网卡 IPv6，或忽略）。开了 `-IncludeWechat` 也一样：`status` 会显示 `v6 0/3`，那是没有 IPv6 上行可写，不是开关没生效 —— 微信的 IPv6 长连接会继续经 exit node，IPv4 那部分照样直连。`-IncludePhoneLink` 同理（目前它的 IPv6 清单是空模板，`v6 0/0` 本身就是「没有可写的段」）。
 
 3. **killswitch 关闭后不再防泄漏**：出口节点断线时，海外流量会… 仍走隧道（路由还在），但若隧道整体掉了，部分应用可能直连本地网络。这是分流的必然代价。
 
@@ -93,7 +93,7 @@
 | 装着 Clash /v2rayN / WireGuard | 它们的 TUN 会被第 2、3、4 层拦下；不会把 4000+ 条路由写进假网卡                   |
 | 没有 IPv6（或运营商不给）              | `Get-Uplink IPv6` 返回空，只写 IPv4 部分，不报错                       |
 | 只有 Windows PowerShell 5.1    | 已验证可跑（`status`/`apply -DryRun`/`off -DryRun` 双引擎实跑过）       |
-| 网卡被改名（`Wi-Fi 2` → `WLAN`）    | `state.json` 里的旧网卡名失效时，`remove`/`off` 会退回「当前上行」再匹配一遍，仍能摘干净 |
+| 网卡被改名（`以太网` → `WLAN`）    | `state.json` 里的旧网卡名失效时，`remove`/`off` 会退回「当前上行」再匹配一遍，仍能摘干净 |
 | 开机早期还没有网络                    | `watch` 记一条日志后空转等待，不刷错误                                    |
 
 `apply` 前还会做两个合理性检查（只告警不阻止）：该网卡上确实存在 IPv4 默认路由；网关 ping 得通。任一条不过，先把 `off` 记在手边。
