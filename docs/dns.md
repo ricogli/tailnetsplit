@@ -1,7 +1,7 @@
 # DNS：曾经分了域，现在默认不做
 
-> 从 [README](../README.md) 第五节移出，子节编号由 5.1–5.7 改为 1.1–1.7。
-> 原 5.8「微信系直连」不属于 DNS 问题，已拆到 README 的「可选扩展」与 [measurements.md](measurements.md)。
+> 从原 README 的「DNS：曾经分了域」一节移出（该节原有中文序号「五」，已取消），子节编号由 5.1–5.7 改为 1.1–1.7。
+> 原 5.8「微信系直连」不属于 DNS 问题，已拆到 README 的「可选扩展：微信系直连」与 [measurements.md](measurements.md)。
 
 ## 1.1 先看清两边的陷阱
 

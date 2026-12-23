@@ -1,6 +1,6 @@
 # 实测记录与性能数据
 
-> 从 [README](../README.md) 第十、十一、十五节与 5.8 的实测证据移出。
+> 从原 README 的三个实测小节（原第十/十一/十五节）与 5.8 的证据移出；README 的中文序号已取消。
 > 子节编号已重排（10.x → 2.x、15.x → 4.x）；历史版本对应的旧编号仍见 CHANGELOG。
 
 ## 1. 微信系直连的实测证据
@@ -145,7 +145,7 @@ apply 前 72 条 → apply 后 4360 条（72 + 4288），一次成功，没有 E
 | `status` 告警摘要 / `log` 动作                   | ✅ 实测：`status` 末尾列出最近 3 条 WARN 并打印日志与 `state.json` 路径；`log -Lines 6` 正常着色输出                           |
 | `update-cn-list.ps1` 在 PS 5.1 下可用          | ✅ 实测：`Get-BitLength` 与 .NET 5+ 原生 `GetBitLength()` 对拍 15 个边界值全一致，PS 5.1 / 7 结果相同                     |
 | 回退路径 `-LegacyNetsh`                        | ✅ 已提权实测：apply 43.2s（写入 18.0s）/remove 39.5s，6115 条全成功，表复原 72/47                                       |
-| 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器             | ⚠️ 逻辑上已覆盖（[README](../README.md) 第四节、[internals.md](internals.md) 的泛化），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡                                     |
+| 多网卡 / 无 IPv6 / 有 Clash-TUN 的机器             | ⚠️ 逻辑上已覆盖（[README](../README.md) 的「日常注意事项」、[internals.md](internals.md) 的泛化），但只在一台 Win11 测试机上验证过，别人机器首次请先 `status` 看选中的网卡                                     |
 
 跑完 `apply` 后，用 `verify` 的三条判据自证：国内 IP → 物理网卡、海外 IP → Tailscale、物理链路自检 `ok`。
 
