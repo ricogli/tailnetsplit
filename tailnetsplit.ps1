@@ -1145,7 +1145,7 @@ function Invoke-ApplyCore {
         $cnRuleCount = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -like ($script:CnRulePrefix + '*') }).Count
         if ($cnRuleCount -eq 0) {
-            Write-Log '提示：国内域名未单独分域，会解析到海外边缘、站点仍经 exit node 访问（较慢）。这是默认取舍；需要国内解析时显式跑 dns-domestic（223.5.5.5 单点风险见 README 第五节）。' 'INFO'
+            Write-Log '提示：国内域名未单独分域，会解析到海外边缘、站点仍经 exit node 访问（较慢）。这是默认取舍；需要国内解析时显式跑 dns-domestic（223.5.5.5 单点风险见仓库 docs/dns.md）。' 'INFO'
         }
     }
 
@@ -2055,7 +2055,7 @@ function Invoke-Verify {
     if (-not $incWxV) {
         Write-Host '== 4. 微信专项断言 ==' -ForegroundColor DarkGray
         Write-Host '  未启用（默认）。工具默认只做国家级 CN 段分流；' -ForegroundColor DarkGray
-        Write-Host '  微信/公众号补充网段是可选扩展：setup -IncludeWechat 才并入，说明见 README「微信系直连」。' -ForegroundColor DarkGray
+        Write-Host '  微信/公众号补充网段是可选扩展：setup -IncludeWechat 才并入，说明见 README「五、可选扩展：微信系直连」。' -ForegroundColor DarkGray
     } else {
     Write-Host '== 4. 微信专项断言（实际连接为准，DNS 覆盖为辅）==' -ForegroundColor Cyan
 

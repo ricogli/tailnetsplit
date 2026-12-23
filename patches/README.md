@@ -10,7 +10,7 @@ Tailscale 在 Windows 上启用 exit node（存在默认路由）时，会以 `t
 的出站（只放行隧道、回环、局域网和 53 端口）。
 
 因此「给国内网段加一条更具体的路由指到物理网关」在数据面上不成立：路由命中了 Wi-Fi，
-包在 WFP 层被丢，应用收到 `WSAEACCES 10013`。本机实测见仓库 README 第十节。
+包在 WFP 层被丢，应用收到 `WSAEACCES 10013`。本机实测见 [`docs/measurements.md`](../docs/measurements.md)。
 
 补丁把 killswitch 变成可关闭；路由优先级（最长前缀匹配）本来就没问题。
 

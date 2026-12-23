@@ -1,7 +1,7 @@
 # 架构选型对比：是否迁移为单二进制守护进程
 
 > 记录时间：2026-12-20  
-> 背景：当前 `tailnetsplit` 已通过 `tailnetsplit.ps1` + `lib/TsRouteApi.cs`（IP Helper API v2）把端到端 `apply` 压到 **2.7s**、`remove` 压到 **1.2s**（稳态 DLL 已缓存），并已修复第二轮 review 指出的 Bug 与 `-DryRun` 安全问题（见 `README.md` §15.6）。本文保留后续演进的技术路线对比，供未来需要重构或分发给他人时参考。
+> 背景：当前 `tailnetsplit` 已通过 `tailnetsplit.ps1` + `lib/TsRouteApi.cs`（IP Helper API v2）把端到端 `apply` 压到 **2.7s**、`remove` 压到 **1.2s**（稳态 DLL 已缓存），并已修复第二轮 review 指出的 Bug 与 `-DryRun` 安全问题（见 [measurements.md](measurements.md) 的 4.6）。本文保留后续演进的技术路线对比，供未来需要重构或分发给他人时参考。
 
 ## 1. 四种路线对比
 
