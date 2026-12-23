@@ -122,7 +122,7 @@ $script:HeartbeatFile = Join-Path $StateDir 'heartbeat.json'
 # 单写者锁。存在感极低（0 字节、进程退出由内核自动释放），但它是「路由表 + state.json
 # 只能有一个写者」的唯一屏障。绝不删除这个文件：删了再建会引入删-重建竞态。
 $script:LockFile  = Join-Path $StateDir '.lock'
-$script:Version = '1.2.2'
+$script:Version = '1.2.3'
 # dns-domestic 之前网卡上的真实 DNS。有它，dns-restore 才能还原成原值，
 # 而不是把用户手动设的静态 DNS 一并清成 DHCP。
 $script:DnsBackupFile = Join-Path $StateDir 'dns-backup.json'
@@ -530,6 +530,59 @@ function Get-UplinkNote {
         return ("-UplinkAlias 锁定的 '{0}' 当前不可用，已回退自动探测（本次用 '{1}'）" -f $Uplink.FallbackFrom, $Uplink.Alias)
     }
     return $null
+}
+
+function Get-DefaultRoute6 {
+    <# IPv6 默认路由（::/0）最终由谁赢下。本工具不写这条路由，但它决定「海外 IPv6 是否也经 exit node」——
+       这条盲区以前只写在 README 里让用户自查，现在由 verify 直接给结论。
+       谁赢以内核答案为准（GetBestRoute2 问一个公网 IPv6 地址），不自己拿度量排序：
+       路由度量与接口度量的优先级规则没必要在这里复刻一遍。
+       候选路由走 TsRoute 的整表快照：Get-NetRoute -DestinationPrefix '::/0' 本机实测要 10 秒，
+       而 Dump 一次只要几十毫秒（表已经进内存，过滤两行而已）。 #>
+    param($Uplink6, $Api, $Names)
+    $cand = @()
+    if ($Api) {
+        foreach ($line in $Api::Dump('IPv6')) {
+            if (-not $line.StartsWith('::/0|')) { continue }
+            $f = $line.Split('|')
+            $cand += [pscustomobject]@{ IfIndex = [int]$f[1]; RouteMetric = [int]$f[3] }
+        }
+    } else {
+        # 没有 IP Helper API 的机器（退回 netsh 那档）只能用慢路径，但这条命令一年也跑不了几次
+        $cand = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue |
+            ForEach-Object { [pscustomobject]@{ IfIndex = [int]$_.ifIndex; RouteMetric = [int]$_.RouteMetric } })
+    }
+    if ($cand.Count -eq 0) {
+        return [pscustomobject]@{ Owner = 'none'; Text = '表里没有 ::/0（IPv6 未启用，或默认路由已被清空）' }
+    }
+    $winIf = -1
+    if ($Api) {
+        $br = $Api::BestRouteDetail('2606:4700:4700::1111')
+        if ($br) { $winIf = [int]($br.Split('|')[0]) }
+    } else {
+        $r = Find-NetRoute -RemoteIPAddress '2606:4700:4700::1111' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($r) { $winIf = [int]$r.InterfaceIndex }
+    }
+    $txt = foreach ($row in $cand) {
+        $alias = $Names[$row.IfIndex]; if (-not $alias) { $alias = '接口 {0}' -f $row.IfIndex }
+        [pscustomobject]@{
+            IfIndex = $row.IfIndex
+            Text    = '{0}（if {1}，路由度量 {2}）' -f $alias, $row.IfIndex, $row.RouteMetric
+        }
+    }
+    # 胜出者排最前，其余按路由度量跟在「胜」后面：内核答案与度量排序不一致时，文字也不会撒谎
+    $first = $txt | Where-Object { $_.IfIndex -eq $winIf } | Select-Object -First 1
+    if ($first) { $rest = @($txt | Where-Object { $_.IfIndex -ne $winIf } | Sort-Object Text) }
+    else { $rest = @($txt); $first = $rest[0]; $rest = @($rest | Select-Object -Skip 1) }
+    $text = if ($rest.Count -gt 0) { '{0} 胜 {1}' -f $first.Text, (($rest | ForEach-Object { $_.Text }) -join '、') } else { $first.Text }
+
+    $owner = 'other'
+    if ($winIf -ge 0) {
+        $winAlias = $Names[$winIf]
+        if ($winAlias -match 'Tailscale') { $owner = 'tailscale' }
+        elseif ($Uplink6 -and $winIf -eq [int]$Uplink6.IfIndex) { $owner = 'physical' }
+    }
+    [pscustomobject]@{ Owner = $owner; Text = $text }
 }
 
 function Get-TailscaleState {
@@ -2208,6 +2261,22 @@ function Invoke-Verify {
         }
     }
 
+    # IPv6 默认路由归属：本工具不写 ::/0，但它决定「海外 IPv6 是否也经 exit node」。
+    # 只在 exit node 开着、却由别的接口赢下默认路由时告警；其余属预期，只报一行灰字。
+    $d6 = Get-DefaultRoute6 -Uplink6 $v6 -Api $api -Names $names
+    if ($d6) {
+        if ($d6.Owner -eq 'none') {
+            Write-Host ("  IPv6  {0}" -f $d6.Text) -ForegroundColor DarkGray
+        } elseif ($exitOn -and $d6.Owner -ne 'tailscale') {
+            Write-Host ("  IPv6  ⚠ {0} —— 海外 IPv6 未经 exit node，从物理链路直出" -f $d6.Text) -ForegroundColor Yellow
+            Write-Host '          成因：exit node 未接管 IPv6 默认路由（Tailscale 侧未下发 ::/0，或只接管了 IPv4）。' -ForegroundColor Yellow
+            Write-Host '          处置：本工具不写这条路由；需要 IPv6 也经 exit node 时，在 Tailscale 管理台确认 exit node 的 IPv6 路由可用。' -ForegroundColor Yellow
+        } else {
+            $suf6 = if ($exitOn) { '海外 IPv6 经 exit node' } else { 'exit node 未启用，IPv6 直出属预期' }
+            Write-Host ("  IPv6  {0} —— {1}" -f $d6.Text, $suf6) -ForegroundColor DarkGray
+        }
+    }
+
     if ($r3Paused -and -not $exitOn) {
         # 这是「工具按设计把路由摘了」，不是「路由没写全」—— 不应引导用户执行 apply
         Write-Host ("  判定    ✅ 已按「exit node 关闭自动摘路由」暂停：国内 {0} 条路由已摘除，属预期结果；重开 exit node 后自动写回" -f $cn.Count) -ForegroundColor Green
@@ -2851,7 +2920,7 @@ function Show-Help {
 
     Write-Host '  【最常用】' -ForegroundColor $c
     Write-Host '    setup            一条走完：前提检查 → 自动解锁 killswitch → 写国内路由（约 3 秒）' -ForegroundColor $w
-    Write-Host '    verify           体检：两个方向的实际出口 IP，以及覆盖对账（我们写的路由内核是否真的在用）' -ForegroundColor $w
+    Write-Host '    verify           体检：两个方向的实际出口 IP、IPv6 默认路由归属，以及覆盖对账（我们写的路由内核是否真的在用）' -ForegroundColor $w
     Write-Host '    task-install     注册开机自启（SYSTEM 常驻 watch），之后不用手动跑任何命令' -ForegroundColor $w
     Write-Host ''
 
